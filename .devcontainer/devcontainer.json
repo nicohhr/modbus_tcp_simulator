@@ -2,14 +2,21 @@
 	"name": "ESP-IDF Dev Environment",
 	"build": {
 		"dockerfile": "Dockerfile",
+		"args": {
+			"USERNAME": "ubuntu",
+			"USER_UID": "1000",
+			"USER_GID": "1000"
+		},
 		"options": ["--network=host"]
 	},
-	"remoteUser": "root",
+	"remoteUser": "ubuntu",
+	"updateRemoteUserUID": false,
 	"workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
 	"workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
 	"containerEnv": {
 		"IDF_PATH": "/opt/esp/idf"
 	},
+	"postStartCommand": "sudo chmod a+rw /dev/ttyACM* /dev/ttyUSB* 2>/dev/null || true",
 	"mounts": [
 		"source=/dev,target=/dev,type=bind"
 	],

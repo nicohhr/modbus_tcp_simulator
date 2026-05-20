@@ -2,11 +2,22 @@
 
 ## Start The Container
 
-Open the ESP-IDF app folder with a devcontainer-compatible editor or tool. The container builds from `.devcontainer/Dockerfile` and mounts the opened folder into `/workspaces/<project-name>`.
+Open the folder with a devcontainer-compatible editor or tool. The container builds from `.devcontainer/Dockerfile` and mounts the opened folder into `/workspaces/<project-name>`.
 
-## Initialize A New Project
+The template starts without ESP-IDF project files. Create the real project at the root or inside a subfolder such as `app/`.
 
-If the opened folder does not already contain an ESP-IDF project, create the project files directly in that folder. Do not run `idf.py create-project <name>` from inside the app folder because it creates a nested project directory.
+## Initialize At The Root
+
+Use this layout when the repository is the ESP-IDF project:
+
+```text
+my_project/
+├── .devcontainer/
+├── .zed/
+├── .clangd
+├── CMakeLists.txt
+└── main/
+```
 
 Create root `CMakeLists.txt`:
 
@@ -35,13 +46,37 @@ void app_main(void)
 }
 ```
 
-Then configure the target:
+Configure the target:
 
 ```bash
 idf.py set-target esp32s3
 ```
 
 Use a different target if your board is not an ESP32-S3.
+
+## Initialize In `app/`
+
+Use this layout when the repository has docs, scripts, or multiple projects and the ESP-IDF app should be nested:
+
+```text
+my_repo/
+├── .devcontainer/
+├── .zed/
+├── app/
+│   ├── .clangd
+│   ├── CMakeLists.txt
+│   └── main/
+└── docs/
+```
+
+Copy or move `.clangd` into `app/.clangd`, then create the ESP-IDF project files under `app/`.
+
+Run ESP-IDF commands from `app/`:
+
+```bash
+cd /workspaces/my_repo/app
+idf.py set-target esp32s3
+```
 
 ## Build
 
@@ -64,15 +99,27 @@ idf.py menuconfig
 On Linux, with the device connected and visible inside the container:
 
 ```bash
+idf.py -p /dev/ttyACM0 flash
+```
+
+or:
+
+```bash
 idf.py -p /dev/ttyUSB0 flash
 ```
 
-If multiple boards are connected, do not assume the USB port number is stable. Add a project-specific helper script that identifies boards by serial number or MAC address.
+If available, prefer a stable `/dev/serial/by-id/...` path instead of hardcoding `ttyACM0` or `ttyUSB0`.
+
+The devcontainer runs this on start to avoid common host/container serial group mismatches:
+
+```bash
+sudo chmod a+rw /dev/ttyACM* /dev/ttyUSB* 2>/dev/null || true
+```
 
 ## Monitor
 
 ```bash
-idf.py -p /dev/ttyUSB0 monitor
+idf.py -p /dev/ttyACM0 monitor
 ```
 
 Exit monitor with `Ctrl+]`.
@@ -81,7 +128,7 @@ Exit monitor with `Ctrl+]`.
 
 Rebuild the container after changing `.devcontainer/Dockerfile` or `.devcontainer/devcontainer.json`.
 
-The image installs ESP-IDF's optional `esp-clang` toolchain and symlinks its `clangd` to `/usr/local/bin/clangd`. Zed also points at that absolute path in `.zed/settings.json`.
+The image installs ESP-IDF's optional `esp-clang` toolchain and symlinks its `clangd` to `/usr/local/bin/clangd`. Zed points at that absolute path in `.zed/settings.json`.
 
 After rebuilding, verify the editor language server uses Espressif clangd:
 
@@ -92,7 +139,7 @@ clangd --version
 
 The path should point to `/usr/local/bin/clangd`, and the version output should say `Espressif clangd`.
 
-If Zed is still attached to an old container, remove the old containers and reopen the folder so Zed creates a clean one from the updated Dockerfile:
+If the editor is still attached to an old container, remove the old containers and reopen the folder so it creates a clean one from the updated Dockerfile:
 
 ```bash
 docker ps -a
