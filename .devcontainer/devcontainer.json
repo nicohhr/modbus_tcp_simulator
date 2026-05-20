@@ -1,0 +1,21 @@
+{
+	"name": "ESP-IDF Dev Environment",
+	"build": {
+		"dockerfile": "Dockerfile",
+		"options": ["--network=host"]
+	},
+	"remoteUser": "root",
+	"workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
+	"workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
+	"containerEnv": {
+		"IDF_PATH": "/opt/esp/idf"
+	},
+	"mounts": [
+		"source=/dev,target=/dev,type=bind"
+	],
+	"runArgs": [
+		"--privileged",
+		"--network=host",
+		"--ipc=host"
+	]
+}

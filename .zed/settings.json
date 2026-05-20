@@ -1,0 +1,12 @@
+{
+	"lsp": {
+		"clangd": {
+			"binary": {
+				"path": "/usr/local/bin/clangd",
+				"arguments": [
+					"--query-driver=/opt/esp/tools/xtensa-esp-elf/**/bin/xtensa-esp*-elf-gcc,/opt/esp/tools/riscv32-esp-elf/**/bin/riscv32-esp-elf-gcc"
+				]
+			}
+		}
+	}
+}
