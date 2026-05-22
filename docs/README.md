@@ -128,13 +128,30 @@ idf.py build
 
 ## Linux Flashing
 
-The container mounts `/dev` and runs privileged so Linux serial devices are visible. The devcontainer also runs this on start:
+The container mounts `/dev` and runs privileged so Linux serial devices are visible. It also adds the host serial group to the container user. This template currently uses `985` because that is the serial-device group ID on the host where it was created:
+
+```json
+"SERIAL_GID": "985"
+"--group-add=985"
+```
+
+The group ID is host-specific. On Arch Linux it is commonly `uucp`; on Debian/Ubuntu it is commonly `dialout`. The Dockerfile creates a matching `host-serial` group inside the image so shells can resolve the group name, and `--group-add=<gid>` adds that group at container runtime. This is the important part for unplug/replug: when Linux recreates `/dev/ttyACM0`, the non-root container user still has read/write access through the matching group.
+
+To find the right group ID for your host, connect the board and check the serial device:
+
+```bash
+ls -l /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
+```
+
+Use the numeric group shown by `ls`, or resolve common serial groups with `getent group uucp` or `getent group dialout`. If your host uses a different ID, update both `SERIAL_GID` and `--group-add` in `.devcontainer/devcontainer.json` to the same value.
+
+The devcontainer also runs this on start as a fallback for devices that already exist when the container starts:
 
 ```bash
 sudo chmod a+rw /dev/ttyACM* /dev/ttyUSB* 2>/dev/null || true
 ```
 
-This avoids common serial group mismatches between host Linux and the container.
+That command does not handle later unplug/replug by itself because the device node is recreated.
 
 Flash with the detected device:
 
@@ -153,7 +170,7 @@ idf.py -p /dev/serial/by-id/<your-board-id> flash
 - The container runs as `ubuntu` with UID/GID `1000` so generated files are not root-owned in the bind-mounted workspace.
 - The container includes Espressif `clangd` from the optional `esp-clang` toolchain for Zed/editor language-server support.
 - `idf.py build` generates `build/compile_commands.json`, which clangd uses for ESP-IDF include paths and defines.
-- `/dev` is mounted and the container runs privileged so Linux serial devices can be used for flashing.
+- `/dev` is mounted, the container runs privileged, `SERIAL_GID` names the host serial group inside the image, and `--group-add=<gid>` gives the non-root user access to reconnected Linux serial devices.
 
 ## References
 

@@ -110,11 +110,30 @@ idf.py -p /dev/ttyUSB0 flash
 
 If available, prefer a stable `/dev/serial/by-id/...` path instead of hardcoding `ttyACM0` or `ttyUSB0`.
 
-The devcontainer runs this on start to avoid common host/container serial group mismatches:
+The devcontainer keeps flashing available after unplug/replug by adding the host serial device group to the non-root container user. This template currently uses `985` because that is the serial-device group ID on the host where it was created:
+
+```json
+"SERIAL_GID": "985"
+"--group-add=985"
+```
+
+The group ID is host-specific. On Arch Linux it is commonly `uucp`; on Debian/Ubuntu it is commonly `dialout`. The Dockerfile creates a matching `host-serial` group inside the image so terminals do not warn about an unknown group ID.
+
+To find the right group ID for your host, connect the board and check the serial device:
+
+```bash
+ls -l /dev/ttyACM* /dev/ttyUSB* 2>/dev/null
+```
+
+Use the numeric group shown by `ls`, or resolve common serial groups with `getent group uucp` or `getent group dialout`. If your host uses a different ID, update both `SERIAL_GID` and `--group-add` in `.devcontainer/devcontainer.json` to the same value.
+
+The devcontainer also runs this on start as a fallback for currently connected devices:
 
 ```bash
 sudo chmod a+rw /dev/ttyACM* /dev/ttyUSB* 2>/dev/null || true
 ```
+
+The fallback alone does not survive unplug/replug because Linux recreates the device node.
 
 ## Monitor
 

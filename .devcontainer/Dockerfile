@@ -5,6 +5,7 @@ FROM espressif/idf:${DOCKER_TAG}
 ARG USERNAME=ubuntu
 ARG USER_UID=1000
 ARG USER_GID=1000
+ARG SERIAL_GID=985
 
 # Use a UTF-8 locale and expose IDF_PATH for tools that do not source export.sh.
 ENV LC_ALL=C.UTF-8
@@ -24,11 +25,14 @@ RUN apt-get update -y && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Match the host UID/GID so files created in the bind-mounted workspace are not root-owned.
+# Name the host serial group GID so shells do not warn about an unknown supplementary group.
 RUN if ! id -u "${USERNAME}" >/dev/null 2>&1; then \
         if ! getent group "${USER_GID}" >/dev/null; then groupadd --gid "${USER_GID}" "${USERNAME}"; fi; \
         useradd --uid "${USER_UID}" --gid "${USER_GID}" -m -s /bin/bash "${USERNAME}"; \
     fi \
-    && usermod -aG dialout,sudo "${USERNAME}" \
+    && if ! getent group "${SERIAL_GID}" >/dev/null; then groupadd --gid "${SERIAL_GID}" host-serial; fi \
+    && SERIAL_GROUP="$(getent group "${SERIAL_GID}" | cut -d: -f1)" \
+    && usermod -aG "dialout,sudo,${SERIAL_GROUP}" "${USERNAME}" \
     && echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}" \
     && chmod 0440 "/etc/sudoers.d/${USERNAME}"
 
