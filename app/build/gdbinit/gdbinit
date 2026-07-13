@@ -1,2 +1,0 @@
-source /workspaces/modbus_tcp_simulator/app/build/gdbinit/symbols
-source /workspaces/modbus_tcp_simulator/app/build/gdbinit/connect

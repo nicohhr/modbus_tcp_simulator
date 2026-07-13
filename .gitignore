@@ -1,6 +1,4 @@
-# New build directories and generated ESP-IDF dependencies.
-# The repository already contains older tracked build files; do not remove those
-# without an explicit cleanup decision.
+# Generated ESP-IDF outputs and downloaded dependencies.
 app/build*/
 app/managed_components/
 app/dependencies.lock
