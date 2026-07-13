@@ -62,6 +62,8 @@ CompileFlags:
     - -fno-shrink-wrap
     - -fstrict-volatile-bitfields
     - -fno-tree-switch-conversion
+    - -fzero-init-padding-bits=all
+    - -fno-malloc-dce
 ```
 
 This only changes how clangd analyzes files in the editor. It does not change the ESP-IDF build, which still uses the generated ESP GCC compile commands.

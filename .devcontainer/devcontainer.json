@@ -11,6 +11,7 @@
 		"options": ["--network=host"]
 	},
 	"remoteUser": "ubuntu",
+	"overrideCommand": false,
 	"updateRemoteUserUID": false,
 	"workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/${localWorkspaceFolderBasename},type=bind",
 	"workspaceFolder": "/workspaces/${localWorkspaceFolderBasename}",
@@ -19,12 +20,13 @@
 	},
 	"postStartCommand": "sudo chmod a+rw /dev/ttyACM* /dev/ttyUSB* 2>/dev/null || true",
 	"mounts": [
-		"source=/dev,target=/dev,type=bind"
+		"source=/dev,target=/dev,type=bind",
+		"source=${localEnv:HOME}/.ssh/authorized_keys,target=/home/ubuntu/.ssh/authorized_keys,type=bind,readonly"
 	],
 	"runArgs": [
 		"--privileged",
-		"--network=host",
 		"--ipc=host",
+		"--publish=100.69.241.17:2222:22",
 		"--group-add=985"
 	]
 }

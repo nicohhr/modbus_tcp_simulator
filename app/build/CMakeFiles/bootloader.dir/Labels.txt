@@ -1,0 +1,13 @@
+# Target labels
+ bootloader
+# Source files and their labels
+/workspaces/modbus_tcp_simulator/app/build/CMakeFiles/bootloader
+/workspaces/modbus_tcp_simulator/app/build/CMakeFiles/bootloader.rule
+/workspaces/modbus_tcp_simulator/app/build/CMakeFiles/bootloader-complete.rule
+/workspaces/modbus_tcp_simulator/app/build/bootloader-prefix/src/bootloader-stamp/bootloader-build.rule
+/workspaces/modbus_tcp_simulator/app/build/bootloader-prefix/src/bootloader-stamp/bootloader-configure.rule
+/workspaces/modbus_tcp_simulator/app/build/bootloader-prefix/src/bootloader-stamp/bootloader-download.rule
+/workspaces/modbus_tcp_simulator/app/build/bootloader-prefix/src/bootloader-stamp/bootloader-install.rule
+/workspaces/modbus_tcp_simulator/app/build/bootloader-prefix/src/bootloader-stamp/bootloader-mkdir.rule
+/workspaces/modbus_tcp_simulator/app/build/bootloader-prefix/src/bootloader-stamp/bootloader-patch.rule
+/workspaces/modbus_tcp_simulator/app/build/bootloader-prefix/src/bootloader-stamp/bootloader-update.rule

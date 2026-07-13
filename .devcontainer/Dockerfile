@@ -17,6 +17,7 @@ ENV IDF_PATH=/opt/esp/idf
 RUN apt-get update -y && apt-get install -y --no-install-recommends \
     git \
     minicom \
+    openssh-server \
     python3-serial \
     screen \
     sudo \
@@ -36,6 +37,20 @@ RUN if ! id -u "${USERNAME}" >/dev/null 2>&1; then \
     && echo "${USERNAME} ALL=(ALL) NOPASSWD:ALL" > "/etc/sudoers.d/${USERNAME}" \
     && chmod 0440 "/etc/sudoers.d/${USERNAME}"
 
+# Accept only the host-mounted public keys for remote editor connections.
+RUN mkdir -p /run/sshd "/home/${USERNAME}/.ssh" \
+    && touch "/home/${USERNAME}/.ssh/authorized_keys" \
+    && chown -R "${USER_UID}:${USER_GID}" "/home/${USERNAME}/.ssh" \
+    && chmod 0700 "/home/${USERNAME}/.ssh" \
+    && chmod 0600 "/home/${USERNAME}/.ssh/authorized_keys" \
+    && printf '%s\n' \
+        'PasswordAuthentication no' \
+        'KbdInteractiveAuthentication no' \
+        'PermitRootLogin no' \
+        'PubkeyAuthentication yes' \
+        'AllowUsers ubuntu' \
+        > /etc/ssh/sshd_config.d/devcontainer.conf
+
 # Install Espressif's LLVM/clangd toolchain and expose clangd/clang on stable paths.
 # Zed points at /usr/local/bin/clangd so it does not depend on shell PATH ordering.
 RUN python /opt/esp/idf/tools/idf_tools.py install esp-clang \
@@ -44,12 +59,18 @@ RUN python /opt/esp/idf/tools/idf_tools.py install esp-clang \
     && ln -sf "${ESP_CLANG_BIN}/clang" /usr/local/bin/clang
 
 # Source ESP-IDF automatically for interactive shells opened in the container.
-RUN echo "source /opt/esp/idf/export.sh > /dev/null 2>&1" >> /root/.bashrc \
-    && echo "source /opt/esp/idf/export.sh > /dev/null 2>&1" >> "/home/${USERNAME}/.bashrc" \
-    && chown "${USER_UID}:${USER_GID}" "/home/${USERNAME}/.bashrc"
+RUN printf '%s\n' \
+        '#!/bin/bash' \
+        'export IDF_TOOLS_PATH=/opt/esp' \
+        'source /opt/esp/idf/export.sh > /dev/null 2>&1' \
+        'exec /bin/bash "$@"' \
+        > /usr/local/bin/esp-idf-shell \
+    && chmod 0755 /usr/local/bin/esp-idf-shell \
+    && usermod --shell /usr/local/bin/esp-idf-shell "${USERNAME}" \
+    && echo "source /opt/esp/idf/export.sh > /dev/null 2>&1" >> /root/.bashrc
 
 # Let devcontainer/Zed choose the process command instead of inheriting image entrypoints.
 ENTRYPOINT []
 
-# Default command for manual `docker run` usage.
-CMD ["/bin/bash"]
+# Keep SSH available for remote editor connections.
+CMD ["/usr/sbin/sshd", "-D", "-e"]

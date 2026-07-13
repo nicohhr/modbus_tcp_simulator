@@ -1,0 +1,2 @@
+source /workspaces/modbus_tcp_simulator/app/build/bootloader/gdbinit/symbols
+source /workspaces/modbus_tcp_simulator/app/build/bootloader/gdbinit/connect
