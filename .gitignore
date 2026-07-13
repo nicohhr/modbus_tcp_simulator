@@ -1,0 +1,12 @@
+# New build directories and generated ESP-IDF dependencies.
+# The repository already contains older tracked build files; do not remove those
+# without an explicit cleanup decision.
+app/build*/
+app/managed_components/
+app/dependencies.lock
+app/sdkconfig.old
+
+# Editor and OS noise
+.DS_Store
+*.swp
+*.tmp

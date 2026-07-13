@@ -1,11 +1,11 @@
 #include <stdio.h>
-#include "freertos/idf_additions.h"
-#include "freertos/projdefs.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 void app_main(void)
 {
     while (1) {
         printf("Hello World\n");
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        vTaskDelay(configTICK_RATE_HZ);
     }
 }
