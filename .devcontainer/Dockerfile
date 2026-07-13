@@ -1,5 +1,5 @@
-# Follow the current ESP-IDF master image published by Espressif.
-ARG DOCKER_TAG=latest
+# Pin the latest stable ESP-IDF release for reproducible tool versions.
+ARG DOCKER_TAG=v6.0.2
 FROM espressif/idf:${DOCKER_TAG}
 
 ARG USERNAME=ubuntu
