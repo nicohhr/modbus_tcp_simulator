@@ -1,5 +1,5 @@
-# Keep the ESP-IDF base image version explicit so tool versions are reproducible.
-ARG DOCKER_TAG=v5.5.3
+# Follow the current ESP-IDF master image published by Espressif.
+ARG DOCKER_TAG=latest
 FROM espressif/idf:${DOCKER_TAG}
 
 ARG USERNAME=ubuntu

@@ -2,6 +2,8 @@
 
 This template provides a Docker-based ESP-IDF development environment using the official `espressif/idf` image.
 
+The container uses the image's `latest` tag, which Espressif defines as the current ESP-IDF `master` branch. Rebuild the container to pick up newer ESP-IDF and toolchain versions. Use a versioned tag in `.devcontainer/Dockerfile` instead if your project requires reproducible tooling.
+
 It intentionally starts with no ESP-IDF project files. Use it as tooling first, then create the ESP-IDF project where you want it.
 
 ## Template Contents
@@ -168,6 +170,7 @@ idf.py -p /dev/serial/by-id/<your-board-id> flash
 ## Notes
 
 - The container runs as `ubuntu` with UID/GID `1000` so generated files are not root-owned in the bind-mounted workspace.
+- The base image follows `espressif/idf:latest` (ESP-IDF `master`), so rebuilding can update ESP-IDF and its toolchains.
 - The container includes Espressif `clangd` from the optional `esp-clang` toolchain for Zed/editor language-server support.
 - `idf.py build` generates `build/compile_commands.json`, which clangd uses for ESP-IDF include paths and defines.
 - `/dev` is mounted, the container runs privileged, `SERIAL_GID` names the host serial group inside the image, and `--group-add=<gid>` gives the non-root user access to reconnected Linux serial devices.

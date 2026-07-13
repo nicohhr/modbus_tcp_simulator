@@ -4,6 +4,8 @@
 
 Open the folder with a devcontainer-compatible editor or tool. The container builds from `.devcontainer/Dockerfile` and mounts the opened folder into `/workspaces/<project-name>`.
 
+The Dockerfile uses `espressif/idf:latest`, which tracks the ESP-IDF `master` branch. Rebuild with a clean image pull when you want to ensure the local container uses the newest published image.
+
 The template starts without ESP-IDF project files. Create the real project at the root or inside a subfolder such as `app/`.
 
 ## Initialize At The Root
@@ -146,6 +148,8 @@ Exit monitor with `Ctrl+]`.
 ## Rebuild The Container
 
 Rebuild the container after changing `.devcontainer/Dockerfile` or `.devcontainer/devcontainer.json`.
+
+Because the base image uses the rolling `latest` tag, rebuild with your editor's no-cache/pull option or run `docker pull espressif/idf:latest` first when you need to refresh ESP-IDF. Pin `DOCKER_TAG` to a release such as `v6.0.2` if reproducible builds are more important than automatically following `master`.
 
 The image installs ESP-IDF's optional `esp-clang` toolchain and symlinks its `clangd` to `/usr/local/bin/clangd`. Zed points at that absolute path in `.zed/settings.json`.
 
