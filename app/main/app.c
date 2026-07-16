@@ -14,7 +14,6 @@
 #include "esp_log.h"
 #include "esp_eth_mac_w5500.h"
 #include "esp_eth_phy_w5500.h"
-#include "esp_eth.h"
 #include "esp_mac.h"
 
 // Wired ethernet controller chip GPIO
