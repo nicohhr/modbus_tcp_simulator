@@ -5,8 +5,11 @@
 Starting from the current small ESP-IDF application, make the board:
 
 1. communicate with its W5500 over SPI;
+
 2. report Ethernet link changes;
+
 3. obtain an IPv4 configuration from DHCP;
+
 4. print its address, netmask, and gateway.
 
 Do not implement OTA yet. Ethernet should survive a cable disconnect and
@@ -62,7 +65,9 @@ Three observations prove three different things:
 
 - driver initialization succeeds: the ESP32-S3 can probably communicate with
   the W5500;
+
 - link becomes connected: the PHY negotiated with the switch/router;
+
 - a GOT_IP event arrives: DHCP completed and the interface has an IPv4 setup.
 
 Do not debug DHCP when the link has never come up.
@@ -72,10 +77,13 @@ Do not debug DHCP when the link has never come up.
 Not all numbers have equal authority. The checkpoints distinguish:
 
 - **Waveshare schematic**: a hardware fact for this board, such as GPIO14;
+
 - **W5500 protocol/driver**: a chip requirement, such as the 16+8-bit SPI
   header;
+
 - **ESP-IDF default**: a maintained upstream starting value that you normally
   leave unchanged;
+
 - **project starting choice**: a reversible engineering choice, such as using
   a conservative 20 MHz clock while bringing up hardware.
 
@@ -87,9 +95,13 @@ changing a schematic fact usually breaks communication.
 Before moving forward:
 
 1. explain to yourself what new object or subsystem you are adding;
+
 2. write only that part;
+
 3. build it;
+
 4. fix the first compiler error by reading its type and the relevant header;
+
 5. commit or otherwise save a known-good point if you want easy rollback.
 
 Run ESP-IDF commands inside the devcontainer:
@@ -113,7 +125,9 @@ Choose whether you prefer an `enum`, `#define`, or typed `static const` values.
 Think about these tradeoffs:
 
 - macros are textual substitution and have no C type;
+
 - `static const int` values have a type and storage semantics;
+
 - an `enum` is convenient for related integer constants.
 
 Use signal names such as `W5500_MOSI_GPIO`, not unexplained names such as
@@ -203,7 +217,9 @@ not yet prove the W5500 responds.
 Before continuing, answer:
 
 - Why use SPI2 rather than the SPI controller connected to flash?
+
 - What work is DMA intended to remove from the CPU?
+
 - Why is the CS pin absent from `spi_bus_config_t`?
 
 ## Checkpoint 3: add the W5500 driver when it first becomes necessary
@@ -235,9 +251,12 @@ idf.py reconfigure
 Observe rather than blindly accepting the command:
 
 - `app/dependencies.lock` records the exact resolved graph;
+
 - `app/managed_components` receives component sources;
+
 - `espressif/wiznet_common` 1.x appears transitively because W5500 2.0.0 uses
   shared WIZnet code;
+
 - `build/compile_commands.json` is regenerated for the compiler and LSP.
 
 Do not add `wiznet_common` yourself and do not edit generated component files.
@@ -309,6 +328,7 @@ change in W5500 2.0.0. In older examples, `int_gpio_num` may appear directly in
 Choose exactly one receive-notification method:
 
 - this board has INT wired to GPIO10, so use interrupt mode;
+
 - do not also set a positive polling period.
 
 Before constructing the MAC, install the shared GPIO ISR service. Its contract
@@ -342,7 +362,9 @@ MAC-address step. The two W5500-specific headers were added in checkpoint 3.
 There are three different objects here:
 
 - the W5500 MAC object moves Ethernet frames over SPI;
+
 - the W5500 PHY object controls reset and reports link/speed/duplex;
+
 - the ESP Ethernet driver owns and coordinates the MAC and PHY.
 
 Start from `ETH_MAC_DEFAULT_CONFIG()`. In ESP-IDF v6.0.2 that macro already
@@ -422,10 +444,13 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle);
 This is your function, not an ESP-IDF API. Its contract should be:
 
 - input requirement: `out_handle` must not be `NULL`;
+
 - first action: set `*out_handle` to `NULL`, so failure never leaves a stale
   handle in the caller;
+
 - success: return `ESP_OK` and store the installed driver handle through
   `*out_handle`;
+
 - failure: return the most useful `esp_err_t`, leave `*out_handle == NULL`, and
   release everything created by this attempt.
 
@@ -436,8 +461,11 @@ and pass its address to your helper.
 Plan the failure paths before writing them:
 
 1. if MAC creation fails, SPI2 is the only resource created here to release;
+
 2. if PHY creation fails, delete the MAC and release SPI2;
+
 3. if driver installation fails, delete PHY, delete MAC, then release SPI2;
+
 4. after successful installation, the driver owns the MAC and PHY.
 
 Object constructors return pointers, while most ESP-IDF operations return an
@@ -514,8 +542,11 @@ supplies all four arguments. In this exercise:
 Write a `switch` for these event IDs:
 
 - `ETHERNET_EVENT_START`
+
 - `ETHERNET_EVENT_CONNECTED`
+
 - `ETHERNET_EVENT_DISCONNECTED`
+
 - `ETHERNET_EVENT_STOP`
 
 For Ethernet events, `event_data` points to an `esp_eth_handle_t`. In other
@@ -552,8 +583,11 @@ does not wait until a cable connects.
 Order is important:
 
 1. create the default event loop;
+
 2. install your W5500 driver;
+
 3. register the Ethernet handler;
+
 4. call `esp_eth_start()`.
 
 Registering before starting prevents you from missing an immediate event.
@@ -666,7 +700,9 @@ For this event, cast `event_data` to `ip_event_got_ip_t *`. Its `ip_info`
 member is an `esp_netif_ip_info_t` containing three `esp_ip4_addr_t` values:
 
 - `ip`
+
 - `netmask`
+
 - `gw`
 
 `IPSTR` is the `printf`-style format text, while `IP2STR(&address)` expands one
@@ -746,8 +782,11 @@ idf.py -p /dev/serial/by-id/<board-id> flash monitor
 Require all of these observations:
 
 - the driver starts without a W5500/SPI error;
+
 - link-up and link-down follow cable state;
+
 - DHCP produces an address, netmask, and gateway;
+
 - disconnecting and reconnecting obtains a working IP again without rebooting.
 
 A successful build proves API and linker consistency only. It cannot prove the
@@ -771,27 +810,43 @@ You are ready for the OTA milestone when you can answer these without reading
 your code:
 
 - Which object owns the MOSI/MISO/SCLK configuration, and which owns CS?
+
 - What is the difference between the W5500 MAC object and PHY object?
+
 - Why does W5500 2.0.0 use `w5500_config.base.int_gpio_num`?
+
 - What does the Ethernet-to-netif glue connect?
+
 - Which event proves physical link, and which event proves DHCP completion?
+
 - Who continues executing after `app_main()` returns?
+
 - Which resources would you release if initialization failed halfway through?
 
 And verify these on the board:
 
 - [ ] PCB revision matches the documented pin map.
+
 - [ ] W5500 dependency is pinned to 2.0.0.
+
 - [ ] Application builds with ESP-IDF v6.0.2.
+
 - [ ] Link-up/down follows cable changes.
+
 - [ ] DHCP supplies address, netmask, and gateway.
+
 - [ ] Cable reconnect works without rebooting.
+
 - [ ] No static address is configured.
 
 ## References to consult when you need evidence
 
 - [ESP-IDF v6.0.2 Ethernet example](https://github.com/espressif/esp-idf/blob/v6.0.2/examples/ethernet/basic/main/ethernet_example_main.c)
+
 - [ESP-IDF v6.0.2 SPI master API](https://docs.espressif.com/projects/esp-idf/en/v6.0.2/esp32s3/api-reference/peripherals/spi_master.html)
+
 - [`espressif/w5500` 2.0.0 component](https://components.espressif.com/components/espressif/w5500/versions/2.0.0/readme)
+
 - [`espressif/w5500` 2.0.0 breaking changes](https://components.espressif.com/components/espressif/w5500/versions/2.0.0/changelog)
+
 - [Waveshare ESP32-S3-ETH wiki](https://www.waveshare.com/wiki/ESP32-S3-ETH)

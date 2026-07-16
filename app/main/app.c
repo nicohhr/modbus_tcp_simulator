@@ -1,3 +1,4 @@
+#include <stdint.h>
 #include <stdio.h>
 #include "driver/gpio.h"
 #include "driver/spi_common.h"
@@ -14,6 +15,7 @@
 #include "esp_eth_mac_w5500.h"
 #include "esp_eth_phy_w5500.h"
 #include "esp_eth.h"
+#include "esp_mac.h"
 
 // Wired ethernet controller chip GPIO
 #define W5500_MOSI_GPIO 11
@@ -24,7 +26,10 @@
 #define W5500_RESET_GPIO 9 // Resets the W5500
 
 static const char *NVS_TAG = "nvs_sys";
+static const char *ETH_TAG = "eth_sys";
 static const char *NVS_NAMESPACE = "storage";
+
+static uint8_t mac_add[6]; // Variable to store the mac address
 
 spi_bus_config_t w5500_bus_config = {
     .mosi_io_num = W5500_MOSI_GPIO,
@@ -44,13 +49,25 @@ spi_device_interface_config_t w5500_interface_conf = {
    .queue_size = 16,
 };
 
-static void init_w500_ethernet(void) {
+esp_eth_handle_t eth_handle = NULL;
+
+static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
+
+    // Checking the handle is valid
+    if (out_handle == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_handle = NULL;
 
     // Initializing SPI bus
-    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &w5500_bus_config, SPI_DMA_CH_AUTO));
+    esp_err_t err = spi_bus_initialize(SPI2_HOST, &w5500_bus_config, SPI_DMA_CH_AUTO);
+
+    if (err != ESP_OK) {
+        return err;
+    }
 
     // Initializing hardware interruption service (receive events from pins)
-    esp_err_t err = gpio_install_isr_service(0);
+    err = gpio_install_isr_service(0);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE ) { // ESP_ERR_INVALID_STATE says that maybe was initialized already
         ESP_ERROR_CHECK(err);
     }
@@ -66,14 +83,48 @@ static void init_w500_ethernet(void) {
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
     phy_config.reset_gpio_num = W5500_RESET_GPIO; // overriding project specific values
 
-    esp_eth_mac_t *esp_eth_mac = esp_eth_mac_new_w5500(&w5500_config, &mac_config);
     esp_eth_phy_t *esp_eth_phy = esp_eth_phy_new_w5500(&phy_config);
+    esp_eth_mac_t *esp_eth_mac = esp_eth_mac_new_w5500(&w5500_config, &mac_config);
+
+    if (esp_eth_phy == NULL) {
+        spi_bus_free(SPI2_HOST);
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (esp_eth_mac == NULL) {
+        esp_eth_phy -> del(esp_eth_phy);
+        spi_bus_free(SPI2_HOST);
+        return ESP_ERR_NO_MEM;
+    }
 
     esp_eth_config_t eth_config = ETH_DEFAULT_CONFIG(esp_eth_mac, esp_eth_phy);
-    esp_eth_handle_t *eth_handle = NULL;
-    err = esp_eth_driver_install(&eth_config, eth_handle);
+    err = esp_eth_driver_install(&eth_config, out_handle);
+    if (err != ESP_OK) {
+        // Free resources to avoid leaks
+        esp_eth_phy -> del(esp_eth_phy);
+        esp_eth_mac -> del(esp_eth_mac);
+        spi_bus_free(SPI2_HOST);
+        return err;
+    }
 
+    // Obtaining mac address from the chip
+    err = esp_read_mac(mac_add, ESP_MAC_ETH);
 
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    // Applying address to the installed driver
+    err = esp_eth_ioctl(*out_handle, ETH_CMD_S_MAC_ADDR, mac_add);
+
+    if (err != ESP_OK){
+        return err;
+    }
+
+    // Display obtained MAC ADRESS
+    ESP_LOGI(ETH_TAG, "obtained MAC add: " MACSTR, MAC2STR(mac_add));
+
+    return ESP_OK;
 }
 
 void init_nvs(void){
@@ -96,6 +147,7 @@ void app_main(void)
 {
 
     init_nvs();
+    ESP_ERROR_CHECK(w5500_driver_init(&eth_handle));
 
     while (1) {
         printf("Hello World\n");
