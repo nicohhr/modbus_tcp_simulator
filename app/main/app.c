@@ -69,7 +69,7 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     // Initializing hardware interruption service (receive events from pins)
     err = gpio_install_isr_service(0);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE ) { // ESP_ERR_INVALID_STATE says that maybe was initialized already
-        ESP_ERROR_CHECK(err);
+        return err;
     }
 
     // Creating default 25500 configuration using macro that becomes the structure at compile time
@@ -83,16 +83,17 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
     phy_config.reset_gpio_num = W5500_RESET_GPIO; // overriding project specific values
 
-    esp_eth_phy_t *esp_eth_phy = esp_eth_phy_new_w5500(&phy_config);
     esp_eth_mac_t *esp_eth_mac = esp_eth_mac_new_w5500(&w5500_config, &mac_config);
 
-    if (esp_eth_phy == NULL) {
+    if (esp_eth_mac == NULL) {
         spi_bus_free(SPI2_HOST);
         return ESP_ERR_NO_MEM;
     }
 
-    if (esp_eth_mac == NULL) {
-        esp_eth_phy -> del(esp_eth_phy);
+    esp_eth_phy_t *esp_eth_phy = esp_eth_phy_new_w5500(&phy_config);
+
+    if (esp_eth_phy == NULL) {
+        esp_eth_mac -> del(esp_eth_mac);
         spi_bus_free(SPI2_HOST);
         return ESP_ERR_NO_MEM;
     }
