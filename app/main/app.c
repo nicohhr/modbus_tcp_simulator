@@ -27,7 +27,6 @@
 
 static const char *NVS_TAG = "nvs_sys";
 static const char *ETH_TAG = "eth_sys";
-static const char *NVS_NAMESPACE = "storage";
 
 static uint8_t mac_add[6]; // Variable to store the mac address
 
@@ -128,26 +127,30 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     return ESP_OK;
 }
 
-void init_nvs(void){
-
-    // Initialize NVS
+static esp_err_t init_nvs(void) {
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        // NVS partition was truncated and needs to be erased
-        ESP_ERROR_CHECK(nvs_flash_erase());
+        err = nvs_flash_erase();
+        if (err != ESP_OK) {
+            return err;
+        }
+
         err = nvs_flash_init();
     }
-    ESP_ERROR_CHECK(err);
 
-    // Open NVS handle (accessing the namespace)
-    ESP_LOGI(NVS_TAG, "\nOpening Non-Volatile Storage (NVS) %s handle...", NVS_NAMESPACE);
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    ESP_LOGI(NVS_TAG, "NVS initialized");
+    return ESP_OK;
 }
 
 
 void app_main(void)
 {
 
-    init_nvs();
+    ESP_ERROR_CHECK(init_nvs());
     ESP_ERROR_CHECK(w5500_driver_init(&eth_handle));
 
     while (1) {
