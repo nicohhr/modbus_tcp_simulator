@@ -67,6 +67,7 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     // Initializing hardware interruption service (receive events from pins)
     err = gpio_install_isr_service(0);
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE ) { // ESP_ERR_INVALID_STATE says that maybe was initialized already
+        spi_bus_free(SPI2_HOST);
         return err;
     }
 
@@ -76,11 +77,12 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     // Defining pin of interruption
     w5500_config.base.int_gpio_num = W5500_INT_GPIO;
 
-    // Initialyzing MAC and PHY components
+    // Initialyzing MAC and PHY configs
     eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
     phy_config.reset_gpio_num = W5500_RESET_GPIO; // overriding project specific values
 
+    // Initialyzing MAC and PHY "objects"
     esp_eth_mac_t *esp_eth_mac = esp_eth_mac_new_w5500(&w5500_config, &mac_config);
 
     if (esp_eth_mac == NULL) {
@@ -110,6 +112,10 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     err = esp_read_mac(mac_add, ESP_MAC_ETH);
 
     if (err != ESP_OK) {
+        // Free resources
+        esp_eth_driver_uninstall(*out_handle);
+        *out_handle = NULL;
+        spi_bus_free(SPI2_HOST);
         return err;
     }
 
@@ -117,6 +123,10 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     err = esp_eth_ioctl(*out_handle, ETH_CMD_S_MAC_ADDR, mac_add);
 
     if (err != ESP_OK){
+        // Free resources
+        esp_eth_driver_uninstall(*out_handle);
+        *out_handle = NULL;
+        spi_bus_free(SPI2_HOST);
         return err;
     }
 
