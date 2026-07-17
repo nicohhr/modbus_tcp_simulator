@@ -1,12 +1,18 @@
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include "driver/gpio.h"
 #include "driver/spi_common.h"
 #include "driver/spi_master.h"
 #include "esp_err.h"
+#include "esp_eth_com.h"
 #include "esp_eth_driver.h"
 #include "esp_eth_mac.h"
+#include "esp_eth_netif_glue.h"
 #include "esp_eth_phy.h"
+#include "esp_event_base.h"
+#include "esp_netif_ip_addr.h"
+#include "esp_netif_types.h"
 #include "freertos/FreeRTOS.h" // IWYU pragma: keep; required before task.h
 #include "freertos/task.h"
 #include "hal/spi_types.h"
@@ -15,6 +21,8 @@
 #include "esp_eth_mac_w5500.h"
 #include "esp_eth_phy_w5500.h"
 #include "esp_mac.h"
+#include "esp_event.h"
+#include "esp_netif.h"
 
 // Wired ethernet controller chip GPIO
 #define W5500_MOSI_GPIO 11
@@ -136,6 +144,66 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     return ESP_OK;
 }
 
+//
+void eth_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data) {
+    switch (event_id) {
+
+        case ETHERNET_EVENT_START:
+            ESP_LOGI(ETH_TAG, "ethernet initialized");
+            break;
+
+        case ETHERNET_EVENT_CONNECTED:
+            ESP_LOGI(ETH_TAG, "ethernet connected");
+            break;
+
+        case ETHERNET_EVENT_DISCONNECTED:
+            ESP_LOGI(ETH_TAG, "ethernet disconnected");
+            break;
+
+        case ETHERNET_EVENT_STOP:
+            ESP_LOGI(ETH_TAG, "ethernet stopped");
+            break;
+    }
+}
+
+void dhcp_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data){
+    // Casting event data
+    ip_event_got_ip_t *casted_event_data = event_data;
+
+    // Login values out
+    ESP_LOGI(ETH_TAG, "IP: " IPSTR, IP2STR(&casted_event_data->ip_info.ip));
+}
+
+static esp_err_t create_eth_netif(esp_eth_handle_t *out_handle){
+
+    // Create eth interface config
+    esp_netif_config_t netif_config = ESP_NETIF_DEFAULT_ETH();
+
+    // Create eth interface instance
+    esp_netif_t *netif = esp_netif_new(&netif_config);
+    if (netif == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    // Create glue handle
+    esp_eth_netif_glue_handle_t glue_handle_eth_netif = esp_eth_new_netif_glue(out_handle);
+    if (netif == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    // Apply glue
+    esp_err_t err = esp_netif_attach(netif, glue_handle_eth_netif);
+
+    if (err != ESP_OK){
+        // Resource cleanup
+        esp_eth_del_netif_glue(glue_handle_eth_netif);
+        esp_netif_destroy(netif);
+        return err;
+    }
+
+    return ESP_OK;
+}
+
 static esp_err_t init_nvs(void) {
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -160,11 +228,29 @@ void app_main(void)
 {
 
     ESP_ERROR_CHECK(init_nvs());
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(w5500_driver_init(&eth_handle));
+    ESP_ERROR_CHECK(create_eth_netif(eth_handle));
+    // Registering event handlers
+    ESP_ERROR_CHECK(esp_event_handler_register(
+        ETH_EVENT,
+        ESP_EVENT_ANY_ID,
+        eth_event_handler,
+        NULL)
+    );
+    ESP_ERROR_CHECK(esp_event_handler_register(
+        IP_EVENT,
+        IP_EVENT_ETH_GOT_IP,
+        dhcp_event_handler,
+        NULL)
+    );
+    // Ethernet
+    ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
-    while (1) {
-        printf("Hello World\n");
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
+    // while (1) {
+    //     printf("Hello World\n");
+    //     vTaskDelay(pdMS_TO_TICKS(1000));
+    // }
 
 }

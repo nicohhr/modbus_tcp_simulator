@@ -7,6 +7,13 @@ Work through these in order:
 1. [01 - Ethernet with DHCP](01_ETHERNET_DHCP.md)
 2. [02 - OTA over Ethernet](02_ETHERNET_OTA.md)
 
+Expanded alternatives with more C, ownership, callback, and API-contract
+explanations:
+
+1. [01 V2 - Ethernet with DHCP](01_ETHERNET_DHCP_V2.md)
+
+2. [02 V2 - OTA over Ethernet](02_ETHERNET_OTA_V2.md)
+
 The guides describe the design, APIs, implementation checkpoints, and tests.
 They deliberately do not place a finished solution in the application.
 
