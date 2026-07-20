@@ -41,6 +41,8 @@ OPTIONS = None
 
 
 def raw_http(path, method="GET", body=None, content_type="application/json"):
+    """Send arbitrary bytes and return status, parsed JSON if possible, and raw body."""
+
     url = f"http://{OPTIONS.host}:{OPTIONS.http_port}{path}"
     request = urllib.request.Request(url, data=body, method=method)
     request.add_header("Accept", "application/json")
@@ -61,17 +63,23 @@ def raw_http(path, method="GET", body=None, content_type="application/json"):
 
 
 def json_http(path, method="GET", value=None):
+    """Compactly encode a JSON value, then use the raw status-preserving helper."""
+
     body = None if value is None else json.dumps(value, separators=(",", ":")).encode()
     return raw_http(path, method, body)
 
 
 def api(path, method="GET", value=None):
+    """Use production CLI request/validation behavior for successful live calls."""
+
     return cli.api_request(
         OPTIONS.host, OPTIONS.http_port, path, OPTIONS.timeout, method=method, body=value
     )
 
 
 def assert_error(test, status, response, expected_status):
+    """Assert both HTTP status and the stable machine-readable error envelope."""
+
     test.assertEqual(status, expected_status, response)
     test.assertIsInstance(response, dict)
     test.assertIsInstance(response.get("error"), dict)
@@ -80,6 +88,8 @@ def assert_error(test, status, response, expected_status):
 
 
 def wait_for_listener(port, timeout=8.0):
+    """Wait through transitional listening=false until the requested rebind completes."""
+
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:
@@ -92,6 +102,8 @@ def wait_for_listener(port, timeout=8.0):
 
 
 def modbus_read(config, transaction=0x4A31):
+    """Perform one real TCP FC04 request and decode it with production CLI logic."""
+
     modbus = config["modbus"]
     with socket.create_connection(
         (OPTIONS.host, modbus["port"]), timeout=OPTIONS.timeout
@@ -113,6 +125,8 @@ def modbus_read(config, transaction=0x4A31):
 
 
 def restore_snapshot(config, value):
+    """Restore exact original value and mode without assuming value is currently settable."""
+
     # Make the held value settable first, restore it, then restore the exact mode.
     temporary = copy.deepcopy(config)
     temporary["generator"]["mode"] = "manual"
@@ -126,8 +140,12 @@ def restore_snapshot(config, value):
 
 
 class LiveBoardTests(unittest.TestCase):
+    """Ordered hardware tests that mutate state and always restore the initial snapshot."""
+
     @classmethod
     def setUpClass(cls):
+        """Capture original state and choose a non-conflicting rebind-test port."""
+
         if OPTIONS is None or not OPTIONS.allow_write:
             raise unittest.SkipTest("live tests require --host and --allow-write")
         cls.original_config = api("/api/v1/config")
@@ -140,6 +158,8 @@ class LiveBoardTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        """Restore board state; cleanup failure must fail the overall run loudly."""
+
         if hasattr(cls, "original_config"):
             try:
                 restore_snapshot(cls.original_config, cls.original_value)
@@ -148,6 +168,8 @@ class LiveBoardTests(unittest.TestCase):
                 raise
 
     def test_01_health_and_every_get_endpoint(self):
+        """Confirm health plus every read-only management resource."""
+
         status, health, _raw = raw_http("/health")
         self.assertEqual(status, 200)
         self.assertEqual(health.get("status"), "ok")
@@ -162,6 +184,8 @@ class LiveBoardTests(unittest.TestCase):
         self.assertIsInstance(status_body.get("modbus"), dict)
 
     def test_02_malformed_json_unknown_route_and_invalid_value(self):
+        """Confirm malformed/unknown/semantic failures use stable status and JSON."""
+
         for method, path in (
             ("PUT", "/api/v1/config"),
             ("PUT", "/api/v1/value"),
@@ -178,10 +202,14 @@ class LiveBoardTests(unittest.TestCase):
                 assert_error(self, status, response, 422)
 
     def test_03_invalid_config_matrix_is_atomic(self):
+        """Reject invalid types/ranges/widths and prove active config never changes."""
+
         baseline = api("/api/v1/config")
         cases = []
 
         def changed(path, value):
+            """Clone baseline and replace one nested field for an atomicity case."""
+
             candidate = copy.deepcopy(baseline)
             cursor = candidate
             for key in path[:-1]:
@@ -214,6 +242,8 @@ class LiveBoardTests(unittest.TestCase):
                 self.assertEqual(api("/api/v1/config"), baseline)
 
     def test_04_real_fc04_profiles_rebind_and_forced_reconnect(self):
+        """Rebind and verify real uint16, int16, and float32 FC04 wire profiles."""
+
         base = copy.deepcopy(self.original_config)
         base["modbus"].update(
             {
@@ -256,6 +286,8 @@ class LiveBoardTests(unittest.TestCase):
                 self.assertEqual(len(first[0]), config["modbus"]["register_count"])
 
     def test_05_reset_status_and_restoreable_state(self):
+        """Exercise scoped resets and committed factory defaults/status."""
+
         config = copy.deepcopy(self.original_config)
         config["generator"]["mode"] = "manual"
         api("/api/v1/config", "PUT", config)
@@ -274,6 +306,8 @@ class LiveBoardTests(unittest.TestCase):
         self.assertEqual(api("/api/v1/status")["modbus"]["port"], default["modbus"]["port"])
 
     def test_06_cli_discovery_recognizes_board(self):
+        """Run actual concurrent CIDR discovery when the caller supplies a network."""
+
         if not OPTIONS.cidr:
             self.skipTest("pass --cidr to exercise concurrent CIDR discovery on hardware")
         network = ipaddress.ip_network(OPTIONS.cidr, strict=False)
@@ -292,6 +326,8 @@ class LiveBoardTests(unittest.TestCase):
 
 
 def persistence_prepare(path):
+    """Save original state and leave a distinctive persistent profile for reboot."""
+
     original = api("/api/v1/config")
     original_value = api("/api/v1/value")["value"]
     expected = copy.deepcopy(original)
@@ -315,6 +351,8 @@ def persistence_prepare(path):
 
 
 def persistence_verify(path):
+    """Verify post-reboot config/value/FC04, then restore original state in finally."""
+
     state = json.loads(Path(path).read_text(encoding="utf-8"))
     if state["host"] != OPTIONS.host or state["http_port"] != OPTIONS.http_port:
         raise SystemExit("persistence state target does not match --host/--http-port")
@@ -334,6 +372,8 @@ def persistence_verify(path):
 
 
 def parse_args(argv):
+    """Require explicit acknowledgement before any live persistent mutation."""
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", required=True)
     parser.add_argument("--http-port", type=int, default=8080)
@@ -361,6 +401,8 @@ def parse_args(argv):
 
 
 def main(argv=None):
+    """Dispatch persistence phases or the ordered live unittest suite."""
+
     global OPTIONS
     OPTIONS = parse_args(sys.argv[1:] if argv is None else argv)
     if OPTIONS.persistence_prepare:

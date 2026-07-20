@@ -1,3 +1,11 @@
+/*
+ * Shared HTTP server for health, push-only application OTA, and management API.
+ *
+ * OTA accepts one complete ESP-IDF application image, streams it directly into
+ * the inactive OTA slot, validates it, selects it for next boot, and restarts.
+ * There is no pull/update URL on the board. This plaintext service is intended
+ * only for the isolated learning network.
+ */
 #include <stdint.h>
 #include <stdio.h>
 
@@ -21,6 +29,7 @@
 static const char *TAG = "ota_server";
 static httpd_handle_t server = NULL;
 
+/* OTA keeps its historical plain-text errors; management errors remain JSON. */
 static esp_err_t send_text_response(httpd_req_t *req, const char *status, const char *message)
 {
     httpd_resp_set_status(req, status);
@@ -28,6 +37,7 @@ static esp_err_t send_text_response(httpd_req_t *req, const char *status, const 
     return httpd_resp_sendstr(req, message);
 }
 
+/* Report running application version and OTA slot for deployment verification. */
 static esp_err_t health_handler(httpd_req_t *req)
 {
     const esp_app_desc_t *app_description = esp_app_get_description();
@@ -50,6 +60,10 @@ static esp_err_t health_handler(httpd_req_t *req)
     return httpd_resp_send(req, response, response_length);
 }
 
+/*
+ * Stream a request body into the inactive application partition. Every failure
+ * before esp_ota_end aborts the write, leaving the running slot unchanged.
+ */
 static esp_err_t ota_handler(httpd_req_t *req)
 {
     size_t image_size = req->content_len;
@@ -57,6 +71,7 @@ static esp_err_t ota_handler(httpd_req_t *req)
         return send_text_response(req, "400 Bad Request", "Firmware body is empty\n");
     }
 
+    /* With two slots, ESP-IDF chooses the slot other than the running image. */
     const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
     if (update_partition == NULL) {
         return send_text_response(req, "500 Internal Server Error", "No inactive OTA partition found\n");
@@ -85,10 +100,12 @@ static esp_err_t ota_handler(httpd_req_t *req)
     size_t remaining = image_size;
     unsigned int consecutive_timeouts = 0;
 
+    /* Receive bounded chunks so RAM usage does not scale with firmware size. */
     while (remaining > 0) {
         size_t requested = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
         int received = httpd_req_recv(req, (char *)buffer, requested);
 
+        /* A few transient receive timeouts are tolerated during a large upload. */
         if (received == HTTPD_SOCK_ERR_TIMEOUT) {
             consecutive_timeouts++;
             if (consecutive_timeouts <= OTA_MAX_CONSECUTIVE_TIMEOUTS) {
@@ -119,12 +136,14 @@ static esp_err_t ota_handler(httpd_req_t *req)
         remaining -= (size_t)received;
     }
 
+    /* esp_ota_end validates image structure/signature metadata before boot selection. */
     err = esp_ota_end(ota_handle);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Firmware validation failed: %s", esp_err_to_name(err));
         return send_text_response(req, "400 Bad Request", "Firmware image validation failed\n");
     }
 
+    /* Only a fully written, validated image becomes the next boot target. */
     err = esp_ota_set_boot_partition(update_partition);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Could not select boot partition: %s", esp_err_to_name(err));
@@ -140,6 +159,7 @@ static esp_err_t ota_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
+/* Idempotently create the shared HTTP server and register every endpoint. */
 esp_err_t ota_server_start(void)
 {
     if (server != NULL) {
@@ -149,7 +169,9 @@ esp_err_t ota_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = OTA_SERVER_PORT;
     config.stack_size = OTA_SERVER_STACK_SIZE;
+    /* health + OTA + seven management operations require more than default 8. */
     config.max_uri_handlers = 12;
+    /* Leave lwIP descriptors for the Modbus listener and its two clients. */
     config.max_open_sockets = 3;
     config.lru_purge_enable = true;
 

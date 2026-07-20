@@ -25,6 +25,8 @@ SPEC.loader.exec_module(cli)
 
 
 def parse_args(argv=None):
+    """Parse legacy options while exposing the configurable CLI's common controls."""
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host", help="board DHCP address or hostname")
     parser.add_argument("--http-port", type=int, default=8080)
@@ -47,7 +49,10 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    """Assert deprecated mapping flags, then forward to the canonical poll command."""
+
     args = parse_args(argv)
+    # Rebuild argv rather than duplicating polling/network/encoding implementation.
     forwarded = [
         "--http-port",
         str(args.http_port),
@@ -69,6 +74,7 @@ def main(argv=None):
     if args.json:
         forwarded.insert(0, "--json")
 
+    # Old callers may still pass mapping flags; treat them as safety assertions.
     assertions = {
         "port": args.port,
         "unit_id": args.unit_id,

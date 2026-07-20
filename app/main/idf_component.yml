@@ -14,5 +14,7 @@ dependencies:
   #   # `public` flag doesn't have an effect dependencies of the `main` component.
   #   # All dependencies of `main` are public by default.
   #   public: true
+  # Pinned board Ethernet MAC/PHY driver used by app.c.
   espressif/w5500: =2.0.0
+  # ESP-IDF 6.0.2 image does not bundle cJSON; pin the registry component.
   espressif/cjson: =1.7.19~2

@@ -2,6 +2,8 @@
 """Host-only tests for scripts/modbus_tester_cli.py.
 
 No board, third-party package, or Internet access is required.
+The suite substitutes in-memory HTTP and socket objects to test both happy paths
+and precise protocol failures deterministically.
 """
 
 from __future__ import annotations
@@ -33,6 +35,8 @@ SPEC.loader.exec_module(cli)
 
 
 def default_config() -> dict:
+    """Return a new mutable valid profile for each test case."""
+
     return {
         "schema_version": 1,
         "modbus": {
@@ -61,11 +65,17 @@ def default_config() -> dict:
 
 
 class ChunkSocket:
+    """Minimal recv-only socket that deliberately fragments a response."""
+
     def __init__(self, payload: bytes, chunk_size: int = 2):
+        """Store unread payload and maximum bytes returned by each recv."""
+
         self.payload = payload
         self.chunk_size = chunk_size
 
     def recv(self, length: int) -> bytes:
+        """Return the next bounded fragment, or EOF after payload exhaustion."""
+
         if not self.payload:
             return b""
         size = min(length, self.chunk_size, len(self.payload))
@@ -74,6 +84,8 @@ class ChunkSocket:
 
 
 def fc04_response(transaction: int, unit: int, registers: list[int]) -> bytes:
+    """Construct a valid MBAP+FC04 response for parser tests."""
+
     pdu = struct.pack(">BB", 4, len(registers) * 2) + struct.pack(
         f">{len(registers)}H", *registers
     )
@@ -81,6 +93,8 @@ def fc04_response(transaction: int, unit: int, registers: list[int]) -> bytes:
 
 
 def wire_registers(raw_value, encoding_type: str, byte_order: str, word_order: str):
+    """Encode test data exactly as a board with the requested orders would."""
+
     packed = struct.pack({"uint16": ">H", "int16": ">h", "float32": ">f"}[encoding_type], raw_value)
     words = [packed[index : index + 2] for index in range(0, len(packed), 2)]
     if byte_order == "little":
@@ -91,10 +105,16 @@ def wire_registers(raw_value, encoding_type: str, byte_order: str, word_order: s
 
 
 class ConfigValidationTests(unittest.TestCase):
+    """Check CLI validation parity before any network mutation is attempted."""
+
     def test_default_profile_is_valid(self):
+        """Accept the reusable known-good baseline unchanged."""
+
         self.assertEqual(cli.validate_config(default_config()), default_config())
 
     def test_rejects_invalid_types_ranges_unit_ports_and_widths(self):
+        """Reject representative invalid values from every config area."""
+
         cases = (
             (("schema_version",), True),
             (("modbus", "port"), 0),
@@ -119,6 +139,8 @@ class ConfigValidationTests(unittest.TestCase):
                     cli.validate_config(config)
 
     def test_float32_requires_two_registers_and_int_word_order_is_fixed(self):
+        """Enforce width/order constraints derived from encoding type."""
+
         config = default_config()
         config["measurement"]["encoding"]["type"] = "float32"
         with self.assertRaisesRegex(cli.ValidationError, "register_count"):
@@ -129,6 +151,8 @@ class ConfigValidationTests(unittest.TestCase):
             cli.validate_config(config)
 
     def test_value_validation_checks_range_and_integer_representability(self):
+        """Reject out-of-range, fractional-raw, and boolean held values."""
+
         config = default_config()
         self.assertEqual(cli.validate_value(12.3, config), 12.3)
         for value in (-0.1, 120.1, 12.34, True):
@@ -137,7 +161,11 @@ class ConfigValidationTests(unittest.TestCase):
 
 
 class ModbusProtocolTests(unittest.TestCase):
+    """Exercise MBAP/FC04 identity, framing, exceptions, and decoding."""
+
     def test_build_fc04_request_has_expected_mbap_and_pdu(self):
+        """Compare every packed request field against expected wire values."""
+
         request = cli.build_fc04_request(0x1234, 7, 99, 2)
         self.assertEqual(
             struct.unpack(">HHHBBHH", request),
@@ -145,12 +173,16 @@ class ModbusProtocolTests(unittest.TestCase):
         )
 
     def test_receive_fc04_handles_fragmented_response(self):
+        """Prove receive_exact reconstructs a response arriving byte by byte."""
+
         result = cli.receive_fc04_response(
             ChunkSocket(fc04_response(42, 3, [0x1234, 0x5678]), 1), 42, 3, 2
         )
         self.assertEqual(result, [0x1234, 0x5678])
 
     def test_receive_fc04_rejects_each_identity_and_shape_mismatch(self):
+        """Reject wrong transaction/protocol/unit/function/byte-count fields."""
+
         good = fc04_response(9, 2, [123])
         mutations = [
             (struct.pack(">H", 8) + good[2:], 9, 2, 1, "transaction"),
@@ -166,11 +198,15 @@ class ModbusProtocolTests(unittest.TestCase):
                 cli.receive_fc04_response(ChunkSocket(payload, 99), transaction, unit, count)
 
     def test_receive_fc04_rejects_exception(self):
+        """Surface a Modbus exception response as a protocol failure."""
+
         payload = struct.pack(">HHHB", 1, 0, 3, 1) + bytes([0x84, 2])
         with self.assertRaisesRegex(cli.ProtocolError, "exception 0x02"):
             cli.receive_fc04_response(ChunkSocket(payload), 1, 1, 1)
 
     def test_decodes_uint16_and_int16_byte_orders(self):
+        """Decode signed/unsigned one-register values in both byte orders."""
+
         for encoding_type, raw, scale, offset, expected in (
             ("uint16", 1234, 0.1, 0.0, 123.4),
             ("int16", -123, 0.1, 0.0, -12.3),
@@ -189,6 +225,8 @@ class ModbusProtocolTests(unittest.TestCase):
                     self.assertAlmostEqual(decoded, expected)
 
     def test_decodes_float32_all_byte_and_word_orders(self):
+        """Decode every supported float32 byte-order/word-order combination."""
+
         for byte_order in ("big", "little"):
             for word_order in ("high_first", "low_first"):
                 with self.subTest(byte_order=byte_order, word_order=word_order):
@@ -210,6 +248,8 @@ class ModbusProtocolTests(unittest.TestCase):
                     self.assertAlmostEqual(value, 26.0)
 
     def test_decode_rejects_wrong_width_nonfinite_and_out_of_range(self):
+        """Reject malformed width, NaN float, and unsafe engineering output."""
+
         with self.assertRaisesRegex(cli.ProtocolError, "expected 1"):
             cli.decode_registers([1, 2], default_config())
         config = default_config()
@@ -222,27 +262,43 @@ class ModbusProtocolTests(unittest.TestCase):
 
 
 class FakeHttpResponse:
+    """Context-manager response implementing the urllib subset used by the CLI."""
+
     def __init__(self, body, status=200):
+        """Serialize one response object and expose an HTTP status."""
+
         self.status = status
         self.raw = json.dumps(body, separators=(",", ":")).encode()
 
     def __enter__(self):
+        """Match urllib response context-manager behavior."""
+
         return self
 
     def __exit__(self, *_args):
+        """Do not suppress exceptions from code under test."""
+
         return False
 
     def read(self, length=-1):
+        """Return all or a caller-bounded prefix like an HTTP response."""
+
         return self.raw if length < 0 else self.raw[:length]
 
 
 class MockApi:
+    """Stateful in-memory implementation of every CLI management interaction."""
+
     def __init__(self):
+        """Initialize mutable config/value state and a request audit trail."""
+
         self.config = default_config()
         self.value = 25.0
         self.requests: list[tuple[str, str, object]] = []
 
     def urlopen(self, request, timeout):
+        """urllib-compatible dispatcher that records method/path/body triples."""
+
         del timeout
         method = request.get_method()
         path = urllib_parse.urlsplit(request.full_url).path
@@ -286,20 +342,30 @@ class MockApi:
 
 
 class HttpAndCliTests(unittest.TestCase):
+    """Run real CLI dispatch/output code against MockApi."""
+
     def setUp(self):
+        """Give every test an isolated mock state and default management port."""
+
         self.api = MockApi()
         self.port = 8080
 
     def invoke(self, argv):
+        """Capture one CLI run's stable exit code, stdout, and stderr."""
+
         stdout, stderr = io.StringIO(), io.StringIO()
         with mock.patch.object(cli.urllib.request, "urlopen", side_effect=self.api.urlopen), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = cli.main(argv)
         return code, stdout.getvalue(), stderr.getvalue()
 
     def common(self, command, *tail):
+        """Build common compact-JSON command arguments."""
+
         return ["--json", "--http-port", str(self.port), command, *tail]
 
     def test_info_config_value_status_and_reset_route_interactions(self):
+        """Verify read commands and reset use their documented HTTP routes."""
+
         for command in ("info", "get-config", "get-value", "status"):
             with self.subTest(command=command):
                 code, stdout, stderr = self.invoke(self.common(command, "127.0.0.1"))
@@ -313,6 +379,8 @@ class HttpAndCliTests(unittest.TestCase):
         self.assertIn(("POST", "/api/v1/reset", {"scope": "value"}), self.api.requests)
 
     def test_configure_and_set_value_send_valid_puts(self):
+        """Verify convenience configuration and held-value PUT bodies."""
+
         code, stdout, stderr = self.invoke(
             self.common("configure", "127.0.0.1", "--unit-id", "17", "--mode", "manual")
         )
@@ -327,6 +395,8 @@ class HttpAndCliTests(unittest.TestCase):
         self.assertIn(("PUT", "/api/v1/value", {"value": 12.3}), self.api.requests)
 
     def test_stable_json_error_and_exit_codes(self):
+        """Keep validation/usage failures machine-readable and exit-stable."""
+
         code, stdout, stderr = self.invoke(["--json", "--timeout", "0", "info", "127.0.0.1"])
         self.assertEqual((code, stdout), (cli.EXIT_VALIDATION, ""))
         error = json.loads(stderr)["error"]
@@ -336,17 +406,23 @@ class HttpAndCliTests(unittest.TestCase):
         self.assertEqual(json.loads(stderr)["error"]["code"], "usage_error")
 
     def test_api_error_preserves_http_status_and_machine_response(self):
+        """Expose HTTP status and server error JSON to calling automation."""
+
         with mock.patch.object(cli.urllib.request, "urlopen", side_effect=self.api.urlopen), self.assertRaises(cli.ApiError) as raised:
             cli.api_request("127.0.0.1", self.port, "/api/v1/missing", 1)
         self.assertEqual(raised.exception.status, 404)
         self.assertEqual(raised.exception.response["error"]["code"], "not_found")
 
     def test_discovery_is_concurrent_and_results_are_sorted(self):
+        """Measure overlapping probes while requiring deterministic IP order."""
+
         lock = threading.Lock()
         active = 0
         peak = 0
 
         def probe(host, *_args, **_kwargs):
+            """Track simultaneous fake probes and return a valid tester identity."""
+
             nonlocal active, peak
             with lock:
                 active += 1
@@ -363,6 +439,8 @@ class HttpAndCliTests(unittest.TestCase):
         self.assertEqual([item["host"] for item in found], ["192.0.2.1", "192.0.2.2"])
 
     def test_discovery_rejects_oversized_or_ipv6_network(self):
+        """Bound accidental scans and document the IPv4-only discovery contract."""
+
         args = argparse.Namespace(cidr="10.0.0.0/8", max_hosts=16, workers=2, http_port=8080, timeout=1)
         with self.assertRaisesRegex(cli.ValidationError, "increase --max-hosts"):
             cli.command_discover(args)
@@ -372,33 +450,51 @@ class HttpAndCliTests(unittest.TestCase):
 
 
 class PollConnection:
+    """In-memory duplex socket that answers each valid poll with raw value 253."""
+
     def __init__(self):
+        """Start with no response bytes and an open synthetic connection."""
+
         self.payload = b""
         self.closed = False
 
     def settimeout(self, _timeout):
+        """Accept the socket API call; in-memory operations cannot block."""
+
         pass
 
     def sendall(self, request):
+        """Validate the request and stage its matching FC04 response."""
+
         transaction, protocol, length, unit, function, address, count = struct.unpack(">HHHBBHH", request)
         if (protocol, length, function, address, count) != (0, 6, 4, 0, 1):
             raise AssertionError("poll sent an invalid FC04 request")
         self.payload = fc04_response(transaction, unit, [253])
 
     def recv(self, length):
+        """Consume up to length response bytes."""
+
         chunk, self.payload = self.payload[:length], self.payload[length:]
         return chunk
 
     def close(self):
+        """Record that reconnect polling closed this session."""
+
         self.closed = True
 
 
 class PollEndToEndTests(unittest.TestCase):
+    """Verify poll uses fetched config and deliberately reconnects when asked."""
+
     def test_poll_uses_http_config_and_reconnects(self):
+        """Run two complete polls and require a fresh connection for each."""
+
         config = default_config()
         connections = []
 
         def connect(*_args, **_kwargs):
+            """Factory that records every synthetic polling session."""
+
             connection = PollConnection()
             connections.append(connection)
             return connection

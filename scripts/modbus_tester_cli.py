@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Manage and poll an ESP32 Modbus TCP tester using only the Python standard library.
 
+Management commands use the versioned JSON API on port 8080. ``poll`` first
+downloads that board's configuration, then opens a separate Modbus TCP client
+connection and validates the complete MBAP/FC04 response before decoding it.
+The board always remains a server; this CLI chooses the board to control.
+
 Exit codes: 0 success, 2 command-line usage, 3 network failure, 4 HTTP API
 failure, 5 protocol/response failure, 6 local validation failure, 130 interrupt.
 """
@@ -41,60 +46,94 @@ class CliError(Exception):
     """A predictable command failure with a stable process exit code."""
 
     def __init__(self, message: str, exit_code: int, code: str) -> None:
+        """Store both human message and stable machine/exit classifications."""
+
         super().__init__(message)
         self.exit_code = exit_code
         self.code = code
 
 
 class UsageError(CliError):
+    """Invalid command syntax or mutually incompatible arguments."""
+
     def __init__(self, message: str) -> None:
+        """Create a command-usage failure with exit code 2."""
+
         super().__init__(message, EXIT_USAGE, "usage_error")
 
 
 class ValidationError(CliError):
+    """Locally rejected value/configuration; no unsafe request was sent."""
+
     def __init__(self, message: str) -> None:
+        """Create a local-validation failure with exit code 6."""
+
         super().__init__(message, EXIT_VALIDATION, "validation_error")
 
 
 class NetworkError(CliError):
+    """DNS, connection, timeout, or socket failure."""
+
     def __init__(self, message: str) -> None:
+        """Create a connectivity failure with exit code 3."""
+
         super().__init__(message, EXIT_NETWORK, "network_error")
 
 
 class ProtocolError(CliError):
+    """Peer responded, but its JSON or Modbus response violated the contract."""
+
     def __init__(self, message: str) -> None:
+        """Create a peer-protocol failure with exit code 5."""
+
         super().__init__(message, EXIT_PROTOCOL, "protocol_error")
 
 
 class ApiError(CliError):
+    """The management server returned a non-success HTTP status."""
+
     def __init__(self, message: str, status: int, response: Any = None) -> None:
+        """Preserve HTTP status/body while assigning API exit code 4."""
+
         super().__init__(message, EXIT_API, "api_error")
         self.status = status
         self.response = response
 
 
 class ArgumentParser(argparse.ArgumentParser):
+    """argparse variant that routes usage failures through stable CLI errors."""
+
     def error(self, message: str) -> NoReturn:
+        """Raise instead of calling argparse's immediate SystemExit."""
+
         raise UsageError(message)
 
 
 def timestamp() -> str:
+    """Return an unambiguous UTC timestamp used in streaming poll records."""
+
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace(
         "+00:00", "Z"
     )
 
 
 def _is_number(value: Any) -> bool:
+    """Accept JSON/Python int or float but reject bool (a subclass of int)."""
+
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 def _finite_number(value: Any, name: str) -> float:
+    """Validate a numeric API field and normalize it to Python float."""
+
     if not _is_number(value) or not math.isfinite(float(value)):
         raise ValidationError(f"{name} must be a finite number")
     return float(value)
 
 
 def _integer(value: Any, name: str, minimum: int, maximum: int) -> int:
+    """Validate a true integer in an inclusive range without coercing strings."""
+
     if not isinstance(value, int) or isinstance(value, bool):
         raise ValidationError(f"{name} must be an integer")
     if not minimum <= value <= maximum:
@@ -103,10 +142,14 @@ def _integer(value: Any, name: str, minimum: int, maximum: int) -> int:
 
 
 def _nearly_integral(value: float) -> bool:
+    """Ignore binary floating noise while rejecting a genuinely fractional raw value."""
+
     return abs(value - round(value)) <= 1e-7 * max(1.0, abs(value))
 
 
 def _object_member(parent: dict[str, Any], key: str, path: str) -> dict[str, Any]:
+    """Fetch a required nested object and produce a path-aware validation error."""
+
     value = parent.get(key)
     if not isinstance(value, dict):
         raise ValidationError(f"{path}.{key} must be an object")
@@ -116,6 +159,8 @@ def _object_member(parent: dict[str, Any], key: str, path: str) -> dict[str, Any
 def _require_exact_fields(
     value: dict[str, Any], expected: set[str], path: str
 ) -> None:
+    """Enforce strict full-resource shape: every field required, none unknown."""
+
     actual = set(value)
     missing = sorted(expected - actual)
     extra = sorted(actual - expected)
@@ -129,7 +174,12 @@ def _require_exact_fields(
 
 
 def validate_config(config: Any) -> dict[str, Any]:
-    """Validate the v1 configuration and return it with derived width normalized."""
+    """Validate v1 exactly and return a copy with register width normalized.
+
+    This intentionally mirrors firmware validation so agents receive useful
+    local errors before a mutating PUT. The firmware remains authoritative and
+    repeats all checks independently.
+    """
     if not isinstance(config, dict):
         raise ValidationError("configuration must be a JSON object")
 
@@ -141,6 +191,7 @@ def validate_config(config: Any) -> dict[str, Any]:
     if version != 1 or isinstance(version, bool):
         raise ValidationError("schema_version must be 1")
 
+    # Resolve the four nested contract areas before checking their exact keys.
     modbus = _object_member(config, "modbus", "config")
     measurement = _object_member(config, "measurement", "config")
     encoding = _object_member(measurement, "encoding", "config.measurement")
@@ -168,6 +219,7 @@ def validate_config(config: Any) -> dict[str, Any]:
     )
     _require_exact_fields(generator, {"mode", "step", "period_ms"}, "config.generator")
 
+    # The v1 Modbus contract is FC04 over one configurable input-register span.
     port = _integer(modbus.get("port"), "modbus.port", 1, 65535)
     if port == 8080:
         raise ValidationError("modbus.port 8080 conflicts with HTTP management and OTA")
@@ -182,6 +234,7 @@ def validate_config(config: Any) -> dict[str, Any]:
     ):
         raise ValidationError("modbus.function_code must be 4")
 
+    # Width is a consequence of raw type: 16-bit=1 register, float32=2.
     encoding_type = encoding.get("type")
     if encoding_type not in ("uint16", "int16", "float32"):
         raise ValidationError("measurement.encoding.type must be uint16, int16, or float32")
@@ -196,6 +249,7 @@ def validate_config(config: Any) -> dict[str, Any]:
     if address + register_count > 65536:
         raise ValidationError("configured register span exceeds address 65535")
 
+    # Units use stable identifiers; arbitrary text is confined to custom label.
     unit = measurement.get("engineering_unit")
     allowed_units = ("degC", "degF", "percent", "bar", "psi", "volt", "ampere", "custom")
     if unit not in allowed_units:
@@ -240,6 +294,7 @@ def validate_config(config: Any) -> dict[str, Any]:
     if encoding_type != "float32" and encoding.get("word_order") != "high_first":
         raise ValidationError("16-bit encodings require word_order high_first")
 
+    # Convert engineering endpoints back through raw=(value-offset)/scale.
     raw_limits = {
         "uint16": (0.0, 65535.0),
         "int16": (-32768.0, 32767.0),
@@ -290,6 +345,8 @@ def validate_config(config: Any) -> dict[str, Any]:
 
 
 def validate_value(value: Any, config: dict[str, Any] | None = None) -> float | int:
+    """Validate a requested engineering value, optionally against board config."""
+
     numeric = _finite_number(value, "value")
     if config is not None:
         minimum = float(config["measurement"]["minimum"])
@@ -313,6 +370,8 @@ def validate_value(value: Any, config: dict[str, Any] | None = None) -> float | 
 
 
 def _host_for_url(host: str) -> str:
+    """Validate a bare host and add URL brackets only for a valid IPv6 address."""
+
     candidate = host.strip()
     if not candidate or "/" in candidate or candidate.startswith(("http://", "https://")):
         raise ValidationError("host must be a hostname or IP address without a URL scheme")
@@ -348,12 +407,19 @@ def api_request(
     method: str = "GET",
     body: Any = None,
 ) -> Any:
+    """Perform one bounded JSON management request and classify failures.
+
+    HTTP status failures become ApiError, inability to reach the peer becomes
+    NetworkError, and a successful but malformed response becomes ProtocolError.
+    """
+
     if not path.startswith("/api/v1/"):
         raise ValidationError("management API path must start with /api/v1/")
     host_part = _host_for_url(host)
     url = f"http://{host_part}:{http_port}{path}"
     data = None
     headers = {"Accept": "application/json", "User-Agent": "modbus-tester-cli/1"}
+    # Compact JSON is deterministic and allow_nan=False keeps it standards-compliant.
     if body is not None:
         data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -365,6 +431,7 @@ def api_request(
                 raise ProtocolError("HTTP response exceeds 1 MiB")
             status = response.status
     except urllib.error.HTTPError as error:
+        # Preserve both stable server JSON and HTTP status for automation.
         raw = error.read(MAX_HTTP_BODY + 1)
         parsed: Any = None
         try:
@@ -395,6 +462,8 @@ def api_request(
 
 
 def validate_info(info: Any) -> dict[str, Any]:
+    """Recognize only this tester device/API pair during direct calls/discovery."""
+
     if not isinstance(info, dict):
         raise ProtocolError("info response must be a JSON object")
     if info.get("device_type") != DEVICE_TYPE or info.get("api_version") != API_VERSION:
@@ -405,6 +474,8 @@ def validate_info(info: Any) -> dict[str, Any]:
 
 
 def receive_exact(connection: socket.socket, length: int) -> bytes:
+    """Read exactly ``length`` stream bytes or fail if the peer closes early."""
+
     data = bytearray()
     while len(data) < length:
         chunk = connection.recv(length - len(data))
@@ -417,6 +488,12 @@ def receive_exact(connection: socket.socket, length: int) -> bytes:
 def build_fc04_request(
     transaction_id: int, unit_id: int, register_address: int, register_count: int
 ) -> bytes:
+    """Build MBAP + FC04 request using big-endian Modbus TCP wire fields.
+
+    ``>HHHBBHH`` is transaction, protocol=0, MBAP length=6, unit, function=4,
+    starting register, and register quantity.
+    """
+
     return struct.pack(
         ">HHHBBHH",
         transaction_id,
@@ -435,12 +512,16 @@ def receive_fc04_response(
     expected_unit_id: int,
     expected_register_count: int,
 ) -> list[int]:
+    """Receive and validate MBAP identity plus exact FC04 response shape."""
+
+    # MBAP is transaction(2), protocol(2), length(2), and unit(1).
     mbap = receive_exact(connection, 7)
     transaction_id, protocol_id, length, unit_id = struct.unpack(">HHHB", mbap)
     expected_byte_count = expected_register_count * 2
     expected_length = expected_byte_count + 3
     if not 2 <= length <= 254:
         raise ProtocolError(f"invalid MBAP length {length}")
+    # MBAP length includes unit ID already read, leaving length-1 PDU bytes.
     pdu = receive_exact(connection, length - 1)
 
     if transaction_id != expected_transaction_id:
@@ -463,10 +544,18 @@ def receive_fc04_response(
         raise ProtocolError(
             f"byte count {pdu[1]}, expected {expected_byte_count}"
         )
+    # Return transport-level 16-bit words; decode_registers applies contract order.
     return list(struct.unpack(f">{expected_register_count}H", pdu[2:]))
 
 
 def decode_registers(registers: Sequence[int], config: dict[str, Any]) -> tuple[Any, float]:
+    """Decode raw Modbus words using configured type/order/scale and range.
+
+    Modbus transports each register as a big-endian word. ``byte_order`` may
+    reverse bytes within each word, then ``word_order`` may reverse float32's
+    two words. Finally engineering = raw * scale + offset.
+    """
+
     encoding = config["measurement"]["encoding"]
     encoding_type = encoding["type"]
     expected_count = 2 if encoding_type == "float32" else 1
@@ -475,6 +564,7 @@ def decode_registers(registers: Sequence[int], config: dict[str, Any]) -> tuple[
             f"received {len(registers)} registers, expected {expected_count}"
         )
 
+    # Start from the actual two network bytes carried by each register.
     words = [struct.pack(">H", word) for word in registers]
     if encoding_type == "float32" and encoding["word_order"] == "low_first":
         words.reverse()
@@ -504,6 +594,8 @@ def decode_registers(registers: Sequence[int], config: dict[str, Any]) -> tuple[
 
 
 def _json_from_file(path: str) -> Any:
+    """Load a full config from UTF-8 file, or stdin when path is ``-``."""
+
     try:
         if path == "-":
             return json.load(sys.stdin)
@@ -514,6 +606,8 @@ def _json_from_file(path: str) -> Any:
 
 
 def _config_updates(args: argparse.Namespace) -> list[tuple[tuple[str, ...], Any]]:
+    """Map provided convenience flags to paths in the full JSON resource."""
+
     mapping = {
         "modbus_port": (("modbus", "port"), args.modbus_port),
         "unit_id": (("modbus", "unit_id"), args.unit_id),
@@ -550,6 +644,8 @@ def _config_updates(args: argparse.Namespace) -> list[tuple[tuple[str, ...], Any
 
 
 def _set_nested(config: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    """Apply one convenience-flag update without silently creating bad objects."""
+
     cursor = config
     for key in path[:-1]:
         child = cursor.get(key)
@@ -560,6 +656,8 @@ def _set_nested(config: dict[str, Any], path: tuple[str, ...], value: Any) -> No
 
 
 def command_discover(args: argparse.Namespace) -> list[dict[str, Any]]:
+    """Concurrently probe a bounded IPv4 CIDR and return recognized boards sorted."""
+
     try:
         network = ipaddress.ip_network(args.cidr, strict=False)
     except ValueError as error:
@@ -577,6 +675,8 @@ def command_discover(args: argparse.Namespace) -> list[dict[str, Any]]:
     addresses = list(network.hosts())
 
     def probe(address: ipaddress.IPv4Address) -> dict[str, Any] | None:
+        """Probe one address; unreachable/non-tester hosts are normal misses."""
+
         try:
             info = api_request(
                 str(address), args.http_port, "/api/v1/info", args.timeout
@@ -587,6 +687,7 @@ def command_discover(args: argparse.Namespace) -> list[dict[str, Any]]:
             return None
 
     found: list[dict[str, Any]] = []
+    # Completion order is nondeterministic, so sort accepted results afterward.
     with ThreadPoolExecutor(max_workers=min(args.workers, max(len(addresses), 1))) as pool:
         futures = {pool.submit(probe, address): address for address in addresses}
         for future in as_completed(futures):
@@ -598,17 +699,23 @@ def command_discover(args: argparse.Namespace) -> list[dict[str, Any]]:
 
 
 def command_info(args: argparse.Namespace) -> dict[str, Any]:
+    """Fetch and validate board identity/capabilities."""
+
     return validate_info(
         api_request(args.host, args.http_port, "/api/v1/info", args.timeout)
     )
 
 
 def get_config(args: argparse.Namespace) -> dict[str, Any]:
+    """Fetch and locally validate the complete active configuration."""
+
     config = api_request(args.host, args.http_port, "/api/v1/config", args.timeout)
     return validate_config(config)
 
 
 def command_configure(args: argparse.Namespace) -> dict[str, Any]:
+    """Build a complete replacement from file/JSON/current+flags, then PUT it."""
+
     updates = _config_updates(args)
     if args.file is not None and args.config_json is not None:
         raise ValidationError("use only one of --file and --config-json")
@@ -620,6 +727,7 @@ def command_configure(args: argparse.Namespace) -> dict[str, Any]:
         except json.JSONDecodeError as error:
             raise ValidationError(f"--config-json is malformed: {error}") from error
     else:
+        # Convenience flags patch a fresh board snapshot, never a stale local default.
         if not updates:
             raise ValidationError("configure requires a configuration source or an update option")
         config = get_config(args)
@@ -631,6 +739,7 @@ def command_configure(args: argparse.Namespace) -> dict[str, Any]:
     measurement = config.get("measurement")
     encoding = measurement.get("encoding") if isinstance(measurement, dict) else None
     encoding_type = encoding.get("type") if isinstance(encoding, dict) else None
+    # Keep derived register_count and irrelevant 16-bit word order consistent.
     if encoding_type in ("uint16", "int16", "float32"):
         modbus = config.get("modbus")
         if isinstance(modbus, dict):
@@ -650,6 +759,8 @@ def command_configure(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_get_value(args: argparse.Namespace) -> dict[str, Any]:
+    """Fetch the current engineering value and verify the required numeric field."""
+
     result = api_request(args.host, args.http_port, "/api/v1/value", args.timeout)
     if not isinstance(result, dict) or not _is_number(result.get("value")):
         raise ProtocolError("value response must contain a numeric value")
@@ -657,6 +768,8 @@ def command_get_value(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_set_value(args: argparse.Namespace) -> dict[str, Any]:
+    """Set a locally validated manual/constant engineering value."""
+
     config = get_config(args)
     if config["generator"]["mode"] == "ramp":
         raise ValidationError("set-value requires generator mode constant or manual")
@@ -675,6 +788,8 @@ def command_set_value(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_reset(args: argparse.Namespace) -> dict[str, Any]:
+    """Request a scoped tester-state reset (not an MCU reboot)."""
+
     result = api_request(
         args.host,
         args.http_port,
@@ -689,6 +804,8 @@ def command_reset(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def command_status(args: argparse.Namespace) -> dict[str, Any]:
+    """Fetch runtime network/listener/heap/config-revision status."""
+
     result = api_request(args.host, args.http_port, "/api/v1/status", args.timeout)
     if not isinstance(result, dict):
         raise ProtocolError("status response must be a JSON object")
@@ -696,6 +813,9 @@ def command_status(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def poll(args: argparse.Namespace) -> int:
+    """Poll FC04 using the board's own contract and emit one record per read."""
+
+    # Snapshot config once for this deterministic polling run.
     config = get_config(args)
     modbus = config["modbus"]
     connection: socket.socket | None = None
@@ -708,6 +828,7 @@ def poll(args: argparse.Namespace) -> int:
         while args.count == 0 or reads < args.count:
             try:
                 if connection is None:
+                    # Connections are lazy so retries/reconnect tests share one path.
                     connection = socket.create_connection(
                         (args.host, modbus["port"]), timeout=args.timeout
                     )
@@ -716,6 +837,7 @@ def poll(args: argparse.Namespace) -> int:
                 delay = next_poll - time.monotonic()
                 if delay > 0:
                     time.sleep(delay)
+                # Transaction ID wraps exactly like the 16-bit MBAP field.
                 transaction_id = (transaction_id + 1) & 0xFFFF
                 connection.sendall(
                     build_fc04_request(
@@ -753,6 +875,7 @@ def poll(args: argparse.Namespace) -> int:
                 next_poll += args.interval
                 if next_poll < time.monotonic():
                     next_poll = time.monotonic() + args.interval
+                # Deliberately close healthy sessions to test client reconnection.
                 if (
                     args.reconnect_every > 0
                     and session_reads >= args.reconnect_every
@@ -761,6 +884,7 @@ def poll(args: argparse.Namespace) -> int:
                     connection.close()
                     connection = None
             except CliError:
+                # Contract failures are deterministic and should not be retried as I/O.
                 raise
             except (ConnectionError, TimeoutError, socket.timeout, OSError) as error:
                 errors += 1
@@ -780,6 +904,8 @@ def poll(args: argparse.Namespace) -> int:
 
 
 def _add_common_options(parser: ArgumentParser, suppress_defaults: bool = False) -> None:
+    """Add shared flags; subcommands suppress defaults so global values survive."""
+
     default: Any = argparse.SUPPRESS if suppress_defaults else False
     parser.add_argument(
         "--json", action="store_true", default=default, help="emit stable JSON"
@@ -799,6 +925,8 @@ def _add_common_options(parser: ArgumentParser, suppress_defaults: bool = False)
 
 
 def build_parser() -> ArgumentParser:
+    """Construct the complete noninteractive command grammar."""
+
     parser = ArgumentParser(description=__doc__)
     _add_common_options(parser)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -862,6 +990,8 @@ def build_parser() -> ArgumentParser:
 
 
 def validate_args(args: argparse.Namespace) -> None:
+    """Validate cross-option numeric constraints after argparse type conversion."""
+
     if not 1 <= args.http_port <= 65535:
         raise ValidationError("--http-port must be between 1 and 65535")
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -884,6 +1014,8 @@ def validate_args(args: argparse.Namespace) -> None:
 
 
 def emit_success(result: Any, json_output: bool, stream: bool = False) -> None:
+    """Emit deterministic sorted JSON, compact for agents and indented for humans."""
+
     if json_output:
         print(json.dumps(result, allow_nan=False, sort_keys=True, separators=(",", ":")), flush=stream)
     else:
@@ -891,6 +1023,8 @@ def emit_success(result: Any, json_output: bool, stream: bool = False) -> None:
 
 
 def emit_error(error: CliError, json_output: bool) -> None:
+    """Write stable machine-readable or concise human errors to stderr."""
+
     if json_output:
         detail: dict[str, Any] = {"code": error.code, "message": str(error)}
         if isinstance(error, ApiError):
@@ -906,11 +1040,14 @@ def emit_error(error: CliError, json_output: bool) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Parse, validate, dispatch, and convert predictable failures to exit codes."""
+
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     json_requested = "--json" in raw_argv
     try:
         args = build_parser().parse_args(raw_argv)
         validate_args(args)
+        # poll streams internally; all other commands return one result object.
         handlers = {
             "discover": command_discover,
             "info": command_info,

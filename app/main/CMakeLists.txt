@@ -1,6 +1,9 @@
+# Compile the application entry point plus the three separated responsibilities:
+# JSON management, Modbus sockets/generation, and persistent tester state.
 idf_component_register(
     SRCS "app.c" "management_api.c" "modbus_server.c" "ota_server.c" "tester_config.c"
     INCLUDE_DIRS "."
+    # ESP-IDF 6 uses explicit component dependencies to expose public headers.
     REQUIRES
         app_update
         cjson

@@ -1,3 +1,11 @@
+/*
+ * Persistent tester configuration and current engineering-value state.
+ *
+ * This module is the single source of truth shared by HTTP, the generator, and
+ * FC04. All public reads take snapshots under state_mutex. Mutations validate
+ * first, update config/value together, persist both NVS blobs, and roll back RAM
+ * if persistence fails. Ramp ticks intentionally do not write flash.
+ */
 #include "tester_config.h"
 
 #include <ctype.h>
@@ -19,11 +27,13 @@
 #define TESTER_MAX_PERIOD_MS 3600000
 #define TESTER_HTTP_PORT 8080
 
+/* Protects the config/value/revision tuple from cross-task mixed snapshots. */
 static SemaphoreHandle_t state_mutex;
 static tester_config_t current_config;
 static double current_value;
 static uint32_t current_revision;
 
+/* Copy a stable validation reason when the caller supplied an error buffer. */
 static void set_error(char *error, size_t size, const char *message)
 {
     if (error != NULL && size > 0) {
@@ -31,6 +41,7 @@ static void set_error(char *error, size_t size, const char *message)
     }
 }
 
+/* Validate the closed standard-unit list and restricted custom-label alphabet. */
 static bool valid_unit_name(const tester_config_t *config)
 {
     static const char *const names[] = {
@@ -61,6 +72,7 @@ static bool valid_unit_name(const tester_config_t *config)
     return true;
 }
 
+/* Confirm that both engineering endpoints map inside the selected raw type. */
 static bool raw_range_is_valid(const tester_config_t *config)
 {
     double raw_min = (config->minimum - config->offset) / config->scale;
@@ -80,11 +92,16 @@ static bool raw_range_is_valid(const tester_config_t *config)
     }
 }
 
+/*
+ * Decimal JSON such as 0.1 is not exact in binary double. This tolerance accepts
+ * harmless representation noise while still rejecting actual fractional raw values.
+ */
 static bool nearly_integral(double value)
 {
     return fabs(value - round(value)) <= 1e-7 * fmax(1.0, fabs(value));
 }
 
+/* Build the legacy-compatible factory profile: FC04 uint16 tenths of degC. */
 void tester_config_defaults(tester_config_t *config)
 {
     memset(config, 0, sizeof(*config));
@@ -107,6 +124,10 @@ void tester_config_defaults(tester_config_t *config)
     config->period_ms = 1000;
 }
 
+/*
+ * Validate the complete resource in dependency order. Later checks safely use
+ * assumptions established earlier (finite numbers, positive scale, valid enums).
+ */
 bool tester_config_validate(const tester_config_t *config, char *error, size_t error_size)
 {
     if (config == NULL) {
@@ -138,6 +159,7 @@ bool tester_config_validate(const tester_config_t *config, char *error, size_t e
         set_error(error, error_size, "modbus.function_code must be 4");
         return false;
     }
+    /* Register width is derived from encoding, never an independent choice. */
     uint16_t expected_count = config->encoding == TESTER_ENCODING_FLOAT32 ? 2 : 1;
     if (config->register_count != expected_count) {
         set_error(error, error_size,
@@ -174,6 +196,7 @@ bool tester_config_validate(const tester_config_t *config, char *error, size_t e
         set_error(error, error_size, "encoding word_order is invalid");
         return false;
     }
+    /* Integer profiles must map range endpoints and every ramp step exactly. */
     if (config->encoding != TESTER_ENCODING_FLOAT32 &&
         config->word_order != TESTER_WORD_ORDER_HIGH_FIRST) {
         set_error(error, error_size, "16-bit encodings require word_order high_first");
@@ -208,6 +231,10 @@ bool tester_config_validate(const tester_config_t *config, char *error, size_t e
     return true;
 }
 
+/*
+ * Persist the current tuple while state_mutex is held by the caller. NVS commit
+ * makes the config/value update durable as one management operation.
+ */
 static esp_err_t persist_locked(void)
 {
     nvs_handle_t handle;
@@ -228,6 +255,7 @@ static esp_err_t persist_locked(void)
     return err;
 }
 
+/* Round through the actual raw representation and return the decoded value. */
 static double quantize_value(const tester_config_t *config, double value)
 {
     if (config->encoding == TESTER_ENCODING_FLOAT32) {
@@ -238,6 +266,10 @@ static double quantize_value(const tester_config_t *config, double value)
     return (double)raw * config->scale + config->offset;
 }
 
+/*
+ * Initialize once, load only a correctly sized/schema-valid NVS blob, validate
+ * the stored value against it, and write back a known-good state.
+ */
 esp_err_t tester_config_init(void)
 {
     if (state_mutex != NULL) {
@@ -264,6 +296,7 @@ esp_err_t tester_config_init(void)
         esp_err_t value_err = nvs_get_blob(handle, TESTER_NVS_VALUE_KEY,
                                            &stored_value, &value_size);
         char validation_error[128];
+        /* Corrupt, stale-schema, or unsafe state is ignored in favor of defaults. */
         if (config_err == ESP_OK && config_size == sizeof(stored_config) &&
             tester_config_validate(&stored_config, validation_error,
                                    sizeof(validation_error))) {
@@ -285,11 +318,13 @@ esp_err_t tester_config_init(void)
     return err;
 }
 
+/* Convenience wrapper for callers that do not need the value. */
 void tester_config_get(tester_config_t *config, uint32_t *revision)
 {
     tester_state_get(config, NULL, revision);
 }
 
+/* Atomically copy any requested subset of the shared state tuple. */
 void tester_state_get(tester_config_t *config, double *value, uint32_t *revision)
 {
     xSemaphoreTake(state_mutex, portMAX_DELAY);
@@ -305,6 +340,7 @@ void tester_state_get(tester_config_t *config, double *value, uint32_t *revision
     xSemaphoreGive(state_mutex);
 }
 
+/* Replace the whole config, normalize/repair the value, persist, then publish revision. */
 esp_err_t tester_config_apply(const tester_config_t *config)
 {
     char validation_error[128];
@@ -315,6 +351,7 @@ esp_err_t tester_config_apply(const tester_config_t *config)
     tester_config_t old_config = current_config;
     double old_value = current_value;
     current_config = *config;
+    /* A previous value outside the new range deterministically becomes minimum. */
     if (current_value < current_config.minimum || current_value > current_config.maximum) {
         current_value = current_config.minimum;
     }
@@ -330,6 +367,7 @@ esp_err_t tester_config_apply(const tester_config_t *config)
     return err;
 }
 
+/* Apply the documented scoped reset and persist the resulting safe tuple. */
 esp_err_t tester_config_reset(tester_reset_scope_t scope)
 {
     xSemaphoreTake(state_mutex, portMAX_DELAY);
@@ -354,6 +392,7 @@ esp_err_t tester_config_reset(tester_reset_scope_t scope)
     return err;
 }
 
+/* Read just the current engineering value using the common snapshot path. */
 double tester_value_get(void)
 {
     double value;
@@ -361,6 +400,10 @@ double tester_value_get(void)
     return value;
 }
 
+/*
+ * Validate an explicit engineering value. HTTP passes require_settable_mode so
+ * ramp cannot be overwritten; internal callers may opt out when appropriate.
+ */
 esp_err_t tester_value_set(double value, bool require_settable_mode,
                            char *error, size_t error_size)
 {
@@ -379,6 +422,7 @@ esp_err_t tester_value_set(double value, bool require_settable_mode,
         set_error(error, error_size, "value is outside the configured measurement range");
         return ESP_ERR_INVALID_ARG;
     }
+    /* Round-trip through raw form so GET and FC04 expose the same real value. */
     double quantized = quantize_value(&current_config, value);
     double tolerance = fmax(1e-9, current_config.scale * 1e-6);
     if (current_config.encoding != TESTER_ENCODING_FLOAT32 &&
@@ -397,6 +441,7 @@ esp_err_t tester_value_set(double value, bool require_settable_mode,
     return err;
 }
 
+/* Advance/wrap ramp state in RAM only; constant and manual deliberately hold. */
 void tester_generator_advance(void)
 {
     xSemaphoreTake(state_mutex, portMAX_DELAY);
@@ -409,6 +454,7 @@ void tester_generator_advance(void)
     xSemaphoreGive(state_mutex);
 }
 
+/* Serialize one 16-bit register using the configured within-register byte order. */
 static void write_word(uint8_t *output, uint16_t value, tester_byte_order_t order)
 {
     if (order == TESTER_BYTE_ORDER_BIG) {
@@ -420,6 +466,7 @@ static void write_word(uint8_t *output, uint16_t value, tester_byte_order_t orde
     }
 }
 
+/* Convert engineering value to raw register payload bytes for an FC04 response. */
 size_t tester_encode_value(const tester_config_t *config, double value,
                            uint8_t output[4])
 {
@@ -434,11 +481,13 @@ size_t tester_encode_value(const tester_config_t *config, double value,
         return 2;
     }
 
+    /* Explicit float cast enforces IEEE-754 binary32 precision before packing. */
     float float_value = (float)raw;
     uint32_t bits;
     memcpy(&bits, &float_value, sizeof(bits));
     uint16_t high = (uint16_t)(bits >> 16);
     uint16_t low = (uint16_t)bits;
+    /* Byte order is applied inside words; word order decides register placement. */
     if (config->word_order == TESTER_WORD_ORDER_HIGH_FIRST) {
         write_word(output, high, config->byte_order);
         write_word(output + 2, low, config->byte_order);
@@ -449,6 +498,7 @@ size_t tester_encode_value(const tester_config_t *config, double value,
     return 4;
 }
 
+/* Safe stable spelling; "unknown" protects logs from invalid enum indexing. */
 const char *tester_encoding_name(tester_encoding_t encoding)
 {
     static const char *const names[] = {"uint16", "int16", "float32"};
@@ -457,16 +507,19 @@ const char *tester_encoding_name(tester_encoding_t encoding)
                : "unknown";
 }
 
+/* Convert byte-order enum to its JSON contract spelling. */
 const char *tester_byte_order_name(tester_byte_order_t order)
 {
     return order == TESTER_BYTE_ORDER_LITTLE ? "little" : "big";
 }
 
+/* Convert word-order enum to its JSON contract spelling. */
 const char *tester_word_order_name(tester_word_order_t order)
 {
     return order == TESTER_WORD_ORDER_LOW_FIRST ? "low_first" : "high_first";
 }
 
+/* Convert generator mode enum to its JSON contract spelling. */
 const char *tester_generator_mode_name(tester_generator_mode_t mode)
 {
     static const char *const names[] = {"ramp", "constant", "manual"};

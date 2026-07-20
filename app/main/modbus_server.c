@@ -1,3 +1,13 @@
+/*
+ * Nonblocking Modbus TCP FC04 server and measurement generator.
+ *
+ * One FreeRTOS task exclusively owns the listener and client sockets. HTTP
+ * handlers and ESP event callbacks only update shared state and notify it.
+ * Another task advances ramp values independently of network traffic.
+ *
+ * TCP is a byte stream, so each client retains unconsumed bytes across recv
+ * calls. The parser handles both fragmented requests and coalesced requests.
+ */
 #include "modbus_server.h"
 
 #include <errno.h>
@@ -16,6 +26,7 @@
 #include "sdkconfig.h"
 #include "tester_config.h"
 
+/* Set only while Ethernet has a usable DHCP address. */
 #define MODBUS_NETWORK_READY_BIT BIT0
 #define MODBUS_READ_INPUT_REGISTERS 0x04
 #define MODBUS_EXCEPTION_ILLEGAL_FUNCTION 0x01
@@ -35,7 +46,9 @@
 #define MODBUS_GENERATOR_TASK_PRIORITY 4
 
 typedef struct {
+    /* A negative descriptor marks an unused fixed-capacity client slot. */
     int socket_fd;
+    /* Accumulates TCP stream data until a complete MBAP-sized ADU exists. */
     uint8_t buffer[MODBUS_MAX_ADU_SIZE];
     size_t buffered;
     TickType_t last_activity;
@@ -43,30 +56,39 @@ typedef struct {
 } modbus_client_t;
 
 static const char *TAG = "modbus_server";
+/* Created once; task notifications request prompt reconfiguration/teardown. */
 static EventGroupHandle_t network_events;
 static TaskHandle_t server_task_handle;
 static TaskHandle_t generator_task_handle;
+/* Cross-core status fields are always accessed while holding status_lock. */
 static volatile bool listener_is_active;
 static volatile uint16_t listener_port;
 static volatile uint8_t active_client_count;
 static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
 
+/* Modbus header/PDU integers are always big-endian on the wire. */
 static uint16_t read_u16_be(const uint8_t *data)
 {
     return ((uint16_t)data[0] << 8) | data[1];
 }
 
+/* Store one host uint16_t in Modbus network byte order. */
 static void write_u16_be(uint8_t *data, uint16_t value)
 {
     data[0] = (uint8_t)(value >> 8);
     data[1] = (uint8_t)value;
 }
 
+/* Read the DHCP-ready event bit without blocking. */
 static bool network_is_ready(void)
 {
     return (xEventGroupGetBits(network_events) & MODBUS_NETWORK_READY_BIT) != 0;
 }
 
+/*
+ * Wait for the active period and advance one ramp step. A config notification
+ * interrupts the timeout so a new mode/period takes effect immediately.
+ */
 static void generator_task(void *argument)
 {
     (void)argument;
@@ -79,6 +101,7 @@ static void generator_task(void *argument)
     }
 }
 
+/* Return a client structure to its reusable empty state. */
 static void reset_client(modbus_client_t *client)
 {
     client->socket_fd = -1;
@@ -87,6 +110,7 @@ static void reset_client(modbus_client_t *client)
     client->peer[0] = '\0';
 }
 
+/* Close both socket directions and release this fixed client slot. */
 static void close_client(modbus_client_t *client)
 {
     if (client->socket_fd >= 0) {
@@ -97,6 +121,7 @@ static void close_client(modbus_client_t *client)
     reset_client(client);
 }
 
+/* Drop all sessions on link loss or configuration rebind. */
 static void close_all_clients(modbus_client_t clients[MODBUS_MAX_CLIENTS])
 {
     for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
@@ -104,12 +129,14 @@ static void close_all_clients(modbus_client_t clients[MODBUS_MAX_CLIENTS])
     }
 }
 
+/* select-driven handling requires accept/recv/send to be nonblocking. */
 static bool make_nonblocking(int socket_fd)
 {
     int flags = fcntl(socket_fd, F_GETFL, 0);
     return flags >= 0 && fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+/* Create, configure, bind, and listen on one runtime-selected TCP port. */
 static int create_listen_socket(uint16_t port)
 {
     int socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -144,6 +171,10 @@ static int create_listen_socket(uint16_t port)
     return socket_fd;
 }
 
+/*
+ * Send an entire response on a nonblocking socket. Short writes and EAGAIN are
+ * normal; select waits in bounded slices and the overall send has a deadline.
+ */
 static bool send_frame(modbus_client_t *client, const uint8_t *frame, size_t length)
 {
     size_t sent_total = 0;
@@ -187,6 +218,7 @@ static bool send_frame(modbus_client_t *client, const uint8_t *frame, size_t len
     return sent_total == length;
 }
 
+/* Return a Modbus exception PDU (original function code with bit 7 set). */
 static bool send_exception(modbus_client_t *client, uint16_t transaction_id,
                            uint8_t unit_id, uint8_t function, uint8_t exception_code)
 {
@@ -203,6 +235,11 @@ static bool send_exception(modbus_client_t *client, uint16_t transaction_id,
     return send_frame(client, response, sizeof(response));
 }
 
+/*
+ * Validate and serve one complete MBAP+PDU request. false means the connection
+ * itself is invalid/broken; ordinary Modbus errors send an exception and keep
+ * the client connected.
+ */
 static bool process_request(modbus_client_t *client, const uint8_t *frame, size_t frame_size)
 {
     uint16_t transaction_id = read_u16_be(&frame[0]);
@@ -212,15 +249,18 @@ static bool process_request(modbus_client_t *client, const uint8_t *frame, size_
     const uint8_t *pdu = &frame[7];
     size_t pdu_length = length - 1;
 
+    /* Protocol ID zero distinguishes Modbus TCP from other MBAP-like traffic. */
     if (protocol_id != 0) {
         ESP_LOGW(TAG, "Closing %s for protocol id %u", client->peer, protocol_id);
         return false;
     }
 
+    /* Snapshot config and value under one lock so their encoding always agrees. */
     tester_config_t config;
     double value;
     tester_state_get(&config, &value, NULL);
 
+    /* Traffic for another gateway unit is ignored rather than answered. */
     if (unit_id != config.unit_id) {
         ESP_LOGW(TAG, "Ignoring transaction %u from %s for unit %u",
                  transaction_id, client->peer, unit_id);
@@ -233,6 +273,7 @@ static bool process_request(modbus_client_t *client, const uint8_t *frame, size_
                               MODBUS_EXCEPTION_ILLEGAL_FUNCTION);
     }
 
+    /* FC04 request PDU: function(1), start address(2), quantity(2). */
     if (pdu_length != 5 || frame_size != 12) {
         return send_exception(client, transaction_id, unit_id, function,
                               MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
@@ -244,17 +285,20 @@ static bool process_request(modbus_client_t *client, const uint8_t *frame, size_
         return send_exception(client, transaction_id, unit_id, function,
                               MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
     }
+    /* v1 exposes exactly the configured measurement span, not a larger map. */
     if (register_address != config.register_address ||
         quantity != config.register_count) {
         return send_exception(client, transaction_id, unit_id, function,
                               MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS);
     }
 
+    /* Encoding produces one register for 16-bit or two for float32. */
     uint8_t encoded[4];
     size_t encoded_length = tester_encode_value(&config, value, encoded);
     uint8_t response[13];
     write_u16_be(&response[0], transaction_id);
     write_u16_be(&response[2], 0);
+    /* MBAP length counts unit ID + function + byte count + encoded bytes. */
     write_u16_be(&response[4], (uint16_t)(3 + encoded_length));
     response[6] = unit_id;
     response[7] = MODBUS_READ_INPUT_REGISTERS;
@@ -273,6 +317,10 @@ static bool process_request(modbus_client_t *client, const uint8_t *frame, size_
     return true;
 }
 
+/*
+ * Append stream bytes and process every complete ADU. Any incomplete trailing
+ * request remains in the buffer for the next readable-socket notification.
+ */
 static bool receive_client_data(modbus_client_t *client)
 {
     if (client->buffered >= sizeof(client->buffer)) {
@@ -296,6 +344,7 @@ static bool receive_client_data(modbus_client_t *client)
     client->buffered += (size_t)received;
     client->last_activity = xTaskGetTickCount();
 
+    /* Seven bytes are required before MBAP length and unit ID are available. */
     while (client->buffered >= 7) {
         uint16_t length = read_u16_be(&client->buffer[4]);
         if (length < 2 || length > MODBUS_MAX_PDU_SIZE + 1) {
@@ -303,6 +352,7 @@ static bool receive_client_data(modbus_client_t *client)
             return false;
         }
 
+        /* MBAP length begins after its own six-byte transaction/protocol/length prefix. */
         size_t frame_size = 6 + length;
         if (client->buffered < frame_size) {
             break;
@@ -320,6 +370,7 @@ static bool receive_client_data(modbus_client_t *client)
     return true;
 }
 
+/* Accept all currently pending sessions until nonblocking accept would wait. */
 static void accept_clients(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLIENTS])
 {
     while (true) {
@@ -333,6 +384,7 @@ static void accept_clients(int listen_socket, modbus_client_t clients[MODBUS_MAX
             return;
         }
 
+        /* Fixed slots bound RAM and leave HTTP enough lwIP descriptors. */
         modbus_client_t *slot = NULL;
         for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
             if (clients[index].socket_fd < 0) {
@@ -358,6 +410,7 @@ static void accept_clients(int listen_socket, modbus_client_t clients[MODBUS_MAX
     }
 }
 
+/* Recompute and publish connection count after each lifecycle change. */
 static void update_active_client_count(modbus_client_t clients[MODBUS_MAX_CLIENTS])
 {
     uint8_t count = 0;
@@ -371,9 +424,14 @@ static void update_active_client_count(modbus_client_t clients[MODBUS_MAX_CLIENT
     portEXIT_CRITICAL(&status_lock);
 }
 
+/*
+ * Run one listener generation. A task notification, network loss, or socket
+ * failure returns to server_task, which performs all teardown and rebinding.
+ */
 static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLIENTS])
 {
     while (network_is_ready()) {
+        /* Config changes wake the socket owner instead of manipulating its FDs. */
         if (ulTaskNotifyTake(pdTRUE, 0) > 0) {
             return;
         }
@@ -383,6 +441,7 @@ static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLI
         FD_SET(listen_socket, &read_fds);
         int max_socket = listen_socket;
 
+        /* Build one read set containing the listener and every live client. */
         for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
             if (clients[index].socket_fd >= 0) {
                 FD_SET(clients[index].socket_fd, &read_fds);
@@ -392,6 +451,7 @@ static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLI
             }
         }
 
+        /* Timeout bounds reaction time even while all sockets are idle. */
         struct timeval timeout = {
             .tv_sec = 0,
             .tv_usec = MODBUS_SELECT_TIMEOUT_MS * 1000,
@@ -430,6 +490,10 @@ static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLI
     }
 }
 
+/*
+ * Long-lived sole socket owner: wait for DHCP, bind a fresh config snapshot,
+ * serve, close clients/listener, and repeat after transition or reconfigure.
+ */
 static void server_task(void *argument)
 {
     (void)argument;
@@ -439,10 +503,12 @@ static void server_task(void *argument)
     }
 
     while (true) {
+        /* Never bind a network-facing listener without a valid IP address. */
         xEventGroupWaitBits(network_events, MODBUS_NETWORK_READY_BIT,
                             pdFALSE, pdTRUE, portMAX_DELAY);
         ulTaskNotifyTake(pdTRUE, 0);
 
+        /* Each generation gets the latest validated persistent port. */
         tester_config_t config;
         tester_config_get(&config, NULL);
         portENTER_CRITICAL(&status_lock);
@@ -472,6 +538,7 @@ static void server_task(void *argument)
     }
 }
 
+/* Initialize persistent state, synchronization objects, and both worker tasks. */
 esp_err_t modbus_server_start(void)
 {
     if (network_events != NULL) {
@@ -516,6 +583,10 @@ esp_err_t modbus_server_start(void)
     return ESP_OK;
 }
 
+/*
+ * Publish transitional status before notifications. This prevents a caller
+ * from mistaking the old listener for a fully rebound new listener.
+ */
 void modbus_server_reconfigure(void)
 {
     portENTER_CRITICAL(&status_lock);
@@ -530,6 +601,7 @@ void modbus_server_reconfigure(void)
     }
 }
 
+/* Copy a coherent, short critical-section snapshot for GET /status. */
 void modbus_server_get_status(modbus_server_status_t *status)
 {
     if (status == NULL) {
@@ -543,6 +615,10 @@ void modbus_server_get_status(modbus_server_status_t *status)
     portEXIT_CRITICAL(&status_lock);
 }
 
+/*
+ * Event-callback-safe readiness update: only bits/notifications are touched;
+ * the dedicated socket task performs the potentially blocking teardown work.
+ */
 void modbus_server_set_network_ready(bool ready)
 {
     if (network_events == NULL) {

@@ -1,3 +1,17 @@
+/*
+ * Application entry point and W5500 Ethernet bring-up.
+ *
+ * Startup order matters:
+ *   1. NVS is initialized so tester_config can load persistent state.
+ *   2. ESP networking/event infrastructure is created.
+ *   3. The Modbus tasks start, but wait for a usable DHCP address.
+ *   4. The W5500 driver and Ethernet netif start DHCP.
+ *   5. The DHCP callback enables Modbus and starts HTTP management/OTA.
+ *
+ * The final loop deliberately remains independent and prints "Hello World"
+ * once per second. It is a simple serial heartbeat proving that networking,
+ * management requests, and listener rebinds do not block app_main.
+ */
 #include <stdint.h>
 #include <stdio.h>
 #include "driver/gpio.h"
@@ -25,7 +39,7 @@
 #include "modbus_server.h"
 #include "ota_server.h"
 
-// Wired ethernet controller chip GPIO
+/* Waveshare ESP32-S3-ETH revision-specific W5500 wiring. */
 #define W5500_MOSI_GPIO 11
 #define W5500_MISO_GPIO 12
 #define W5500_SCLK_GPIO 13
@@ -36,17 +50,20 @@
 static const char *NVS_TAG = "nvs_sys";
 static const char *ETH_TAG = "eth_sys";
 
-static uint8_t mac_add[6]; // Variable to store the mac address
+/* Ethernet MAC derived from the ESP32's factory-programmed base address. */
+static uint8_t mac_add[6];
 
+/* SPI bus pins and transfer size shared with the W5500 MAC driver. */
 spi_bus_config_t w5500_bus_config = {
     .mosi_io_num = W5500_MOSI_GPIO,
     .miso_io_num = W5500_MISO_GPIO,
     .sclk_io_num = W5500_SCLK_GPIO,
-    .quadwp_io_num = -1, // unused
+    .quadwp_io_num = -1, /* Quad-SPI pins are unused by the W5500. */
     .quadhd_io_num = -1,
     .max_transfer_sz = 2048,
 };
 
+/* W5500 SPI protocol framing and chip-select configuration. */
 spi_device_interface_config_t w5500_interface_conf = {
    .command_bits = 16,
    .address_bits = 8 ,
@@ -56,42 +73,50 @@ spi_device_interface_config_t w5500_interface_conf = {
    .queue_size = 16,
 };
 
+/* Kept for the lifetime of the application after driver installation. */
 esp_eth_handle_t eth_handle = NULL;
 
+/*
+ * Create the SPI bus, W5500 MAC/PHY objects, and installed Ethernet driver.
+ *
+ * Ownership is transferred step by step. Each failure path releases only the
+ * resources acquired so far, and out_handle stays NULL unless installation
+ * succeeds. The caller later starts the installed driver with esp_eth_start.
+ */
 static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
-
-    // Checking the handle is valid
+    /* A required output pointer prevents silently leaking the driver handle. */
     if (out_handle == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     *out_handle = NULL;
 
-    // Initializing SPI bus
+    /* SPI2 is dedicated to the onboard W5500 in this application. */
     esp_err_t err = spi_bus_initialize(SPI2_HOST, &w5500_bus_config, SPI_DMA_CH_AUTO);
 
     if (err != ESP_OK) {
         return err;
     }
 
-    // Initializing hardware interruption service (receive events from pins)
+    /* The W5500 INT GPIO needs the shared GPIO ISR service. */
     err = gpio_install_isr_service(0);
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE ) { // ESP_ERR_INVALID_STATE says that maybe was initialized already
+    /* INVALID_STATE means another component already installed the service. */
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE ) {
         spi_bus_free(SPI2_HOST);
         return err;
     }
 
-    // Creating default 25500 configuration using macro that becomes the structure at compile time
+    /* Start with the component defaults, then apply board-specific pins. */
     eth_w5500_config_t w5500_config = ETH_W5500_DEFAULT_CONFIG(SPI2_HOST, &w5500_interface_conf);
 
-    // Defining pin of interruption
+    /* The MAC driver waits on this GPIO when the W5500 receives data. */
     w5500_config.base.int_gpio_num = W5500_INT_GPIO;
 
-    // Initialyzing MAC and PHY configs
+    /* MAC controls SPI/Ethernet frames; PHY controls link/reset behavior. */
     eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
     eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
-    phy_config.reset_gpio_num = W5500_RESET_GPIO; // overriding project specific values
+    phy_config.reset_gpio_num = W5500_RESET_GPIO;
 
-    // Initialyzing MAC and PHY "objects"
+    /* These constructors allocate driver-owned MAC and PHY objects. */
     esp_eth_mac_t *esp_eth_mac = esp_eth_mac_new_w5500(&w5500_config, &mac_config);
 
     if (esp_eth_mac == NULL) {
@@ -110,42 +135,45 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     esp_eth_config_t eth_config = ETH_DEFAULT_CONFIG(esp_eth_mac, esp_eth_phy);
     err = esp_eth_driver_install(&eth_config, out_handle);
     if (err != ESP_OK) {
-        // Free resources to avoid leaks
+        /* Install failed before ownership transfer completed. */
         esp_eth_phy -> del(esp_eth_phy);
         esp_eth_mac -> del(esp_eth_mac);
         spi_bus_free(SPI2_HOST);
         return err;
     }
 
-    // Obtaining mac address from the chip
+    /* Use the ESP32's Ethernet MAC identity rather than a hard-coded address. */
     err = esp_read_mac(mac_add, ESP_MAC_ETH);
 
     if (err != ESP_OK) {
-        // Resource cleanup after fail
+        /* The installed driver is now responsible for deleting MAC and PHY. */
         esp_eth_driver_uninstall(*out_handle);
         *out_handle = NULL;
         spi_bus_free(SPI2_HOST);
         return err;
     }
 
-    // Applying address to the installed driver
+    /* Program that identity into the W5500 driver before starting Ethernet. */
     err = esp_eth_ioctl(*out_handle, ETH_CMD_S_MAC_ADDR, mac_add);
 
     if (err != ESP_OK){
-        // Free resources
+        /* Driver uninstall releases its MAC/PHY objects on this failure path. */
         esp_eth_driver_uninstall(*out_handle);
         *out_handle = NULL;
         spi_bus_free(SPI2_HOST);
         return err;
     }
 
-    // Display obtained MAC ADRESS
+    /* Log the address used on the wire for board identification/debugging. */
     ESP_LOGI(ETH_TAG, "obtained MAC add: " MACSTR, MAC2STR(mac_add));
 
     return ESP_OK;
 }
 
-//
+/*
+ * Ethernet link-state callback. Keep event callbacks short: they only log,
+ * update the Modbus task's event bit, and notify that task to close sockets.
+ */
 void eth_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data) {
     switch (event_id) {
 
@@ -169,11 +197,15 @@ void eth_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_i
     }
 }
 
+/*
+ * DHCP success means the board is actually addressable. Enable the Modbus
+ * listener and start the shared HTTP service only after an address exists.
+ */
 void dhcp_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data){
-    // Casting event data
+    /* ESP-IDF supplies the acquired address, gateway, and netmask here. */
     ip_event_got_ip_t *casted_event_data = event_data;
 
-    // Login values out
+    /* These logs are the authoritative way to find the current DHCP address. */
     ESP_LOGI(ETH_TAG, "IP: " IPSTR, IP2STR(&casted_event_data->ip_info.ip));
     ESP_LOGI(ETH_TAG, "Gateway: " IPSTR, IP2STR(&casted_event_data->ip_info.gw));
     ESP_LOGI(ETH_TAG, "Netmask: " IPSTR, IP2STR(&casted_event_data->ip_info.netmask));
@@ -186,35 +218,39 @@ void dhcp_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_
     }
 }
 
+/* Stop accepting/serving Modbus traffic as soon as DHCP loses the address. */
 void lost_ip_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     ESP_LOGI(ETH_TAG, "DHCP address lost");
     modbus_server_set_network_ready(false);
 }
 
+/*
+ * Attach the installed Ethernet driver to an ESP network interface.
+ * The glue translates Ethernet driver events/packets into esp-netif/lwIP.
+ */
 static esp_err_t create_eth_netif(esp_eth_handle_t out_handle){
-
-    // Create eth interface config
+    /* Default Ethernet netif enables a DHCP client. */
     esp_netif_config_t netif_config = ESP_NETIF_DEFAULT_ETH();
 
-    // Create eth interface instance
+    /* The netif owns IP configuration and the lwIP-facing interface. */
     esp_netif_t *netif = esp_netif_new(&netif_config);
     if (netif == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
-    // Create glue handle
+    /* Glue binds this particular driver handle to the new netif. */
     esp_eth_netif_glue_handle_t glue_handle_eth_netif = esp_eth_new_netif_glue(out_handle);
     if (glue_handle_eth_netif == NULL) {
         esp_netif_destroy(netif);
         return ESP_ERR_NO_MEM;
     }
 
-    // Apply glue
+    /* Attachment transfers packets and lifecycle events between both sides. */
     esp_err_t err = esp_netif_attach(netif, glue_handle_eth_netif);
 
     if (err != ESP_OK){
-        // Resource cleanup
+        /* Attachment failed, so neither allocation has a long-term owner. */
         esp_eth_del_netif_glue(glue_handle_eth_netif);
         esp_netif_destroy(netif);
         return err;
@@ -223,6 +259,11 @@ static esp_err_t create_eth_netif(esp_eth_handle_t out_handle){
     return ESP_OK;
 }
 
+/*
+ * Initialize NVS, recovering from the two ESP-IDF conditions that require an
+ * erase. Erasing here is limited to an unusable/incompatible NVS partition;
+ * normal boots preserve the tester configuration and explicit held value.
+ */
 static esp_err_t init_nvs(void) {
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -245,14 +286,14 @@ static esp_err_t init_nvs(void) {
 
 void app_main(void)
 {
-
+    /* Fail fast on boot-critical initialization errors. */
     ESP_ERROR_CHECK(init_nvs());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(modbus_server_start());
     ESP_ERROR_CHECK(w5500_driver_init(&eth_handle));
     ESP_ERROR_CHECK(create_eth_netif(eth_handle));
-    // Registering event handlers
+    /* Register callbacks before starting Ethernet so no event is missed. */
     ESP_ERROR_CHECK(esp_event_handler_register(
         ETH_EVENT,
         ESP_EVENT_ANY_ID,
@@ -271,9 +312,10 @@ void app_main(void)
         lost_ip_event_handler,
         NULL)
     );
-    // Ethernet
+    /* Starting the driver begins link negotiation followed by DHCP. */
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
+    /* Independent serial heartbeat retained from the learning baseline. */
     while (1) {
         printf("Hello World\n");
         fflush(stdout);

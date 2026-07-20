@@ -1,3 +1,11 @@
+/*
+ * Versioned JSON management API mounted on the existing HTTP/OTA server.
+ *
+ * Handlers follow the same pipeline: bound/read body -> strict JSON parse ->
+ * semantic validation -> persistent state mutation -> stable JSON response.
+ * This module never owns Modbus sockets; it notifies the dedicated socket task
+ * after a configuration change.
+ */
 #include "management_api.h"
 
 #include <math.h>
@@ -14,10 +22,12 @@
 #include "modbus_server.h"
 #include "tester_config.h"
 
+/* Bound heap use and reject unexpectedly large management requests. */
 #define API_BODY_MAX 4096
 #define API_VERSION "v1"
 #define API_DEVICE_TYPE "modbus-tcp-tester"
 
+/* Send already serialized JSON, primarily as the allocation-failure fallback. */
 static esp_err_t send_json_text(httpd_req_t *req, const char *status,
                                 const char *json)
 {
@@ -27,6 +37,7 @@ static esp_err_t send_json_text(httpd_req_t *req, const char *status,
     return httpd_resp_sendstr(req, json);
 }
 
+/* Serialize and consume a cJSON tree, then release its serialized buffer. */
 static esp_err_t send_json(httpd_req_t *req, const char *status, cJSON *root)
 {
     char *serialized = cJSON_PrintUnformatted(root);
@@ -43,6 +54,7 @@ static esp_err_t send_json(httpd_req_t *req, const char *status, cJSON *root)
     return err;
 }
 
+/* Build the stable machine-readable {error:{code,message}} envelope. */
 static esp_err_t send_error(httpd_req_t *req, const char *status,
                             const char *code, const char *message)
 {
@@ -53,6 +65,11 @@ static esp_err_t send_error(httpd_req_t *req, const char *status,
     return send_json(req, status, root);
 }
 
+/*
+ * Receive exactly Content-Length bytes, NUL-terminate them, and require one
+ * complete JSON object with no trailing content. On failure this helper sends
+ * the HTTP error itself and returns ESP_FAIL so handlers do not send twice.
+ */
 static esp_err_t read_json_body(httpd_req_t *req, bool allow_empty,
                                 cJSON **root)
 {
@@ -70,6 +87,7 @@ static esp_err_t read_json_body(httpd_req_t *req, bool allow_empty,
         return ESP_FAIL;
     }
 
+    /* One extra byte lets cJSON use its NUL-terminated parsing API safely. */
     char *body = malloc(req->content_len + 1);
     if (body == NULL) {
         send_error(req, "500 Internal Server Error", "internal_error",
@@ -77,6 +95,7 @@ static esp_err_t read_json_body(httpd_req_t *req, bool allow_empty,
         return ESP_FAIL;
     }
     size_t received_total = 0;
+    /* HTTPD may return a body in several chunks; timeout is retryable. */
     while (received_total < req->content_len) {
         int received = httpd_req_recv(req, body + received_total,
                                       req->content_len - received_total);
@@ -107,6 +126,10 @@ static esp_err_t read_json_body(httpd_req_t *req, bool allow_empty,
     return ESP_OK;
 }
 
+/*
+ * Enforce full-replacement schema shape, including duplicate rejection. cJSON
+ * preserves duplicate object members, so a simple key lookup is insufficient.
+ */
 static bool exact_fields(const cJSON *object, const char *const *names,
                          size_t name_count, const char *context,
                          char *error, size_t error_size)
@@ -142,6 +165,7 @@ static bool exact_fields(const cJSON *object, const char *const *names,
     return true;
 }
 
+/* Convert the compact C structure to the documented nested JSON resource. */
 static cJSON *config_json(const tester_config_t *config)
 {
     cJSON *root = cJSON_CreateObject();
@@ -177,6 +201,7 @@ static cJSON *config_json(const tester_config_t *config)
     return root;
 }
 
+/* Extract one finite JSON number; NaN/Infinity are never valid API values. */
 static bool number_field(const cJSON *object, const char *name, double *value,
                          char *error, size_t error_size)
 {
@@ -189,6 +214,7 @@ static bool number_field(const cJSON *object, const char *name, double *value,
     return true;
 }
 
+/* Validate as double before narrowing, preventing uint8/uint16 wraparound. */
 static bool integer_field(const cJSON *object, const char *name,
                           unsigned int minimum, unsigned int maximum,
                           unsigned int *value, char *error, size_t error_size)
@@ -206,6 +232,7 @@ static bool integer_field(const cJSON *object, const char *name,
     return true;
 }
 
+/* Copy a bounded JSON string into fixed storage, including its terminator. */
 static bool string_field(const cJSON *object, const char *name,
                          char *destination, size_t destination_size,
                          char *error, size_t error_size)
@@ -221,6 +248,7 @@ static bool string_field(const cJSON *object, const char *name,
     return true;
 }
 
+/* Validate fields that are fixed by v1, such as table=input_registers. */
 static bool exact_string(const cJSON *object, const char *name,
                          const char *expected, char *error, size_t error_size)
 {
@@ -232,6 +260,7 @@ static bool exact_string(const cJSON *object, const char *name,
     return true;
 }
 
+/* Translate public JSON spelling into the internal encoding enum. */
 static bool parse_encoding_name(const char *name, tester_encoding_t *encoding)
 {
     if (strcmp(name, "uint16") == 0) {
@@ -246,9 +275,14 @@ static bool parse_encoding_name(const char *name, tester_encoding_t *encoding)
     return true;
 }
 
+/*
+ * Parse a strict full configuration into fixed C storage. Shape/type/bounds
+ * are checked here; tester_config_validate performs cross-field semantics.
+ */
 static bool parse_config(const cJSON *root, tester_config_t *config,
                          char *error, size_t error_size)
 {
+    /* Each list is the complete allowed/required set for that object level. */
     static const char *const root_fields[] = {
         "schema_version", "modbus", "measurement", "generator",
     };
@@ -267,6 +301,7 @@ static bool parse_config(const cJSON *root, tester_config_t *config,
                       "config", error, error_size)) {
         return false;
     }
+    /* Zero-fill guarantees unused string bytes and enum defaults are defined. */
     memset(config, 0, sizeof(*config));
     unsigned int integer;
     if (!integer_field(root, "schema_version", 1, 1, &integer, error, error_size)) {
@@ -362,9 +397,11 @@ static bool parse_config(const cJSON *root, tester_config_t *config,
         return false;
     }
     config->period_ms = integer;
+    /* Central validation covers scaling, width, address span, units, and mode. */
     return tester_config_validate(config, error, error_size);
 }
 
+/* Snapshot config/value together and build the live-value JSON response. */
 static cJSON *value_json(void)
 {
     tester_config_t config;
@@ -378,9 +415,11 @@ static cJSON *value_json(void)
     return root;
 }
 
+/* Board recognition endpoint used by concurrent CIDR discovery. */
 static esp_err_t info_handler(httpd_req_t *req)
 {
     const esp_app_desc_t *description = esp_app_get_description();
+    /* Ethernet MAC is stable and unique enough to identify boards in the lab. */
     uint8_t mac[6] = {0};
     esp_read_mac(mac, ESP_MAC_ETH);
     char board_id[18];
@@ -402,6 +441,7 @@ static esp_err_t info_handler(httpd_req_t *req)
     return send_json(req, "200 OK", root);
 }
 
+/* Return the complete active persistent configuration resource. */
 static esp_err_t config_get_handler(httpd_req_t *req)
 {
     tester_config_t config;
@@ -409,6 +449,7 @@ static esp_err_t config_get_handler(httpd_req_t *req)
     return send_json(req, "200 OK", config_json(&config));
 }
 
+/* Validate, persist, publish, and trigger safe Modbus close/rebind. */
 static esp_err_t config_put_handler(httpd_req_t *req)
 {
     cJSON *root;
@@ -425,15 +466,18 @@ static esp_err_t config_put_handler(httpd_req_t *req)
         return send_error(req, "500 Internal Server Error", "persistence_failed",
                           "configuration could not be saved to NVS");
     }
+    /* Notification returns quickly; the socket-owner task performs rebind. */
     modbus_server_reconfigure();
     return send_json(req, "200 OK", config_json(&config));
 }
 
+/* Return current engineering value, unit, and active generator mode. */
 static esp_err_t value_get_handler(httpd_req_t *req)
 {
     return send_json(req, "200 OK", value_json());
 }
 
+/* Set one representable held value; ramp mode is rejected by state validation. */
 static esp_err_t value_put_handler(httpd_req_t *req)
 {
     cJSON *root;
@@ -461,6 +505,10 @@ static esp_err_t value_put_handler(httpd_req_t *req)
     return send_json(req, "200 OK", value_json());
 }
 
+/*
+ * Apply scoped state reset. An empty body means "all"; this resets tester state
+ * and deliberately does not reboot the MCU or erase OTA partitions.
+ */
 static esp_err_t reset_handler(httpd_req_t *req)
 {
     cJSON *root;
@@ -503,6 +551,7 @@ static esp_err_t reset_handler(httpd_req_t *req)
         return send_error(req, "500 Internal Server Error", "persistence_failed",
                           "reset state could not be saved to NVS");
     }
+    /* Config reset may change the port/contract; value-only reset cannot. */
     if (scope != TESTER_RESET_VALUE) modbus_server_reconfigure();
     cJSON *response = cJSON_CreateObject();
     cJSON_AddStringToObject(response, "status", "reset");
@@ -510,6 +559,7 @@ static esp_err_t reset_handler(httpd_req_t *req)
     return send_json(req, "200 OK", response);
 }
 
+/* Combine persistent-state and socket-task snapshots into operational status. */
 static esp_err_t status_handler(httpd_req_t *req)
 {
     tester_config_t config;
@@ -530,12 +580,14 @@ static esp_err_t status_handler(httpd_req_t *req)
     return send_json(req, "200 OK", root);
 }
 
+/* Keep unknown routes machine-readable instead of HTTPD's default text body. */
 static esp_err_t not_found_handler(httpd_req_t *req, httpd_err_code_t error)
 {
     (void)error;
     return send_error(req, "404 Not Found", "not_found", "unknown management route");
 }
 
+/* Register all seven operations on the shared port-8080 HTTP server. */
 esp_err_t management_api_register(httpd_handle_t server)
 {
     static const httpd_uri_t routes[] = {
@@ -547,6 +599,7 @@ esp_err_t management_api_register(httpd_handle_t server)
         {.uri = "/api/v1/reset", .method = HTTP_POST, .handler = reset_handler},
         {.uri = "/api/v1/status", .method = HTTP_GET, .handler = status_handler},
     };
+    /* Stop immediately if any route fails so ota_server_start can tear down. */
     for (size_t index = 0; index < sizeof(routes) / sizeof(routes[0]); index++) {
         esp_err_t err = httpd_register_uri_handler(server, &routes[index]);
         if (err != ESP_OK) return err;
