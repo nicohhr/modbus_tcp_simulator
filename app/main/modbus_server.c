@@ -1,5 +1,5 @@
 /*
- * Nonblocking Modbus TCP FC04 server and measurement generator.
+ * Nonblocking Modbus TCP FC01/FC04/FC05 server and measurement generator.
  *
  * One FreeRTOS task exclusively owns the listener and client sockets. HTTP
  * handlers and ESP event callbacks only update shared state and notify it.
@@ -23,15 +23,19 @@
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "onboard_led.h"
 #include "sdkconfig.h"
 #include "tester_config.h"
 
-/* Set only while Ethernet has a usable DHCP address. */
+/* Set only while Ethernet has a usable DHCP or static address. */
 #define MODBUS_NETWORK_READY_BIT BIT0
+#define MODBUS_READ_COILS 0x01
 #define MODBUS_READ_INPUT_REGISTERS 0x04
+#define MODBUS_WRITE_SINGLE_COIL 0x05
 #define MODBUS_EXCEPTION_ILLEGAL_FUNCTION 0x01
 #define MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS 0x02
 #define MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE 0x03
+#define MODBUS_EXCEPTION_SERVER_DEVICE_FAILURE 0x04
 #define MODBUS_MAX_PDU_SIZE 253
 #define MODBUS_MAX_ADU_SIZE (6 + 1 + MODBUS_MAX_PDU_SIZE)
 #define MODBUS_MAX_CLIENTS 2
@@ -268,6 +272,60 @@ static bool process_request(modbus_client_t *client, const uint8_t *frame, size_
     }
 
     uint8_t function = pdu[0];
+
+    if (function == MODBUS_READ_COILS) {
+        /* FC01 request PDU: function(1), start address(2), quantity(2). */
+        if (pdu_length != 5 || frame_size != 12) {
+            return send_exception(client, transaction_id, unit_id, function,
+                                  MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
+        }
+        uint16_t coil_address = read_u16_be(&pdu[1]);
+        uint16_t quantity = read_u16_be(&pdu[3]);
+        if (quantity != 1) {
+            return send_exception(client, transaction_id, unit_id, function,
+                                  MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
+        }
+        if (coil_address != ONBOARD_LED_COIL_ADDRESS) {
+            return send_exception(client, transaction_id, unit_id, function,
+                                  MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS);
+        }
+
+        uint8_t response[10];
+        write_u16_be(&response[0], transaction_id);
+        write_u16_be(&response[2], 0);
+        write_u16_be(&response[4], 4);
+        response[6] = unit_id;
+        response[7] = MODBUS_READ_COILS;
+        response[8] = 1;
+        response[9] = onboard_led_get() ? 0x01 : 0x00;
+        return send_frame(client, response, sizeof(response));
+    }
+
+    if (function == MODBUS_WRITE_SINGLE_COIL) {
+        /* FC05 request and success response are both function/address/value. */
+        if (pdu_length != 5 || frame_size != 12) {
+            return send_exception(client, transaction_id, unit_id, function,
+                                  MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
+        }
+        uint16_t coil_address = read_u16_be(&pdu[1]);
+        uint16_t output_value = read_u16_be(&pdu[3]);
+        if (coil_address != ONBOARD_LED_COIL_ADDRESS) {
+            return send_exception(client, transaction_id, unit_id, function,
+                                  MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS);
+        }
+        if (output_value != 0xFF00 && output_value != 0x0000) {
+            return send_exception(client, transaction_id, unit_id, function,
+                                  MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
+        }
+        if (onboard_led_set(output_value == 0xFF00) != ESP_OK) {
+            return send_exception(client, transaction_id, unit_id, function,
+                                  MODBUS_EXCEPTION_SERVER_DEVICE_FAILURE);
+        }
+
+        /* FC05 success must echo the complete request ADU unchanged. */
+        return send_frame(client, frame, frame_size);
+    }
+
     if (function != MODBUS_READ_INPUT_REGISTERS) {
         return send_exception(client, transaction_id, unit_id, function,
                               MODBUS_EXCEPTION_ILLEGAL_FUNCTION);

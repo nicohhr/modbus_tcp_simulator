@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Modbus TCP Tester Management API",
-    "version": "1.0.0",
-    "description": "Versioned management API for a configurable FC04 Modbus TCP tester. The ESP32 remains a server: clients choose which board to manage and poll, and there is no outbound SCADA destination. HTTP management and OTA on port 8080 are unauthenticated plaintext for an isolated learning network only. They are not production-safe and must not be exposed to untrusted networks. Every unlisted route returns the Error schema with HTTP 404 and error.code not_found."
+    "version": "1.1.0",
+    "description": "Versioned management API for a configurable Modbus TCP tester with an FC04 measurement, an FC01/FC05 onboard LED coil, persistent identity, and persistent DHCP/static Ethernet IPv4 management. The ESP32 remains a server: clients choose which board to manage and poll, and there is no outbound SCADA destination. HTTP management and OTA on port 8080 are unauthenticated plaintext for an isolated learning network only. They are not production-safe and must not be exposed to untrusted networks. Every unlisted route returns the Error schema with HTTP 404 and error.code not_found."
   },
   "servers": [
     {
@@ -12,7 +12,7 @@
       "variables": {
         "board": {
           "default": "192.168.30.77",
-          "description": "Board DHCP address or hostname"
+          "description": "Board DHCP/static address or hostname"
         }
       }
     }
@@ -26,6 +26,10 @@
     {
       "name": "configuration",
       "description": "Persistent Modbus and generator configuration"
+    },
+    {
+      "name": "network",
+      "description": "Persistent Ethernet DHCP/static IPv4 configuration"
     },
     {
       "name": "value",
@@ -53,6 +57,69 @@
                 }
               }
             }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/v1/identity": {
+      "get": {
+        "tags": ["identity"],
+        "summary": "Read the persistent user-settable board label",
+        "description": "This label is independent of immutable board_id and tester configuration.",
+        "operationId": "getTesterIdentity",
+        "responses": {
+          "200": {
+            "description": "Current identity; empty means no user label is assigned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      },
+      "put": {
+        "tags": ["identity"],
+        "summary": "Replace the persistent user-settable board label",
+        "description": "Strict full-resource replacement. Missing, unknown, and duplicate fields are rejected. Empty identity clears the label. The label is stored in a dedicated NVS namespace and is preserved by OTA and all tester config/value reset scopes.",
+        "operationId": "replaceTesterIdentity",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Identity"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Identity validated and persisted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Identity"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/MalformedJson"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
           },
           "500": {
             "$ref": "#/components/responses/InternalError"
@@ -103,6 +170,69 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/MalformedJson"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/v1/network": {
+      "get": {
+        "tags": ["network"],
+        "summary": "Read Ethernet mode and active IPv4 state",
+        "description": "Returns the saved mode plus the address, gateway, netmask, and main DNS currently active on the Ethernet netif.",
+        "operationId": "getNetworkConfig",
+        "responses": {
+          "200": {
+            "description": "Current Ethernet mode and runtime IPv4 state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkState"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      },
+      "put": {
+        "tags": ["network"],
+        "summary": "Select persistent DHCP or static IPv4 mode",
+        "description": "The request is strict and mode-specific: DHCP accepts only mode, while static requires address, gateway, contiguous usable netmask, and DNS. Unsafe or inconsistent addresses are rejected before one network/config NVS blob is committed. The complete response is sent before a 1500 ms restart timer starts. Reconnect at the configured static address or discover the new DHCP lease.",
+        "operationId": "replaceNetworkConfig",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetworkUpdate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Network configuration committed; delayed restart scheduled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkUpdateResponse"
                 }
               }
             }
@@ -188,7 +318,7 @@
       "post": {
         "tags": ["operations"],
         "summary": "Reset persistent configuration and/or the live value",
-        "description": "An omitted body is equivalent to {\"scope\":\"all\"}. Scope config restores and persists factory configuration; it preserves the live value when valid under the defaults, otherwise it uses the default minimum. Scope value keeps configuration and resets the live value to the configured minimum. Scope all restores/persists factory configuration and resets the value to the factory minimum. This operation does not reboot the board.",
+        "description": "An omitted body is equivalent to {\"scope\":\"all\"}. Scope config restores and persists factory configuration; it preserves the live value when valid under the defaults, otherwise it uses the default minimum. Scope value keeps configuration and resets the live value to the configured minimum. Scope all restores/persists factory configuration and resets the value to the factory minimum. Every scope preserves the separately stored user identity and network configuration. This operation does not reboot the board.",
         "operationId": "resetTester",
         "requestBody": {
           "required": false,
@@ -254,6 +384,139 @@
       "Config": {
         "$ref": "../schemas/tester-config-v1.json"
       },
+      "Identity": {
+        "$ref": "../schemas/tester-identity-v1.json"
+      },
+      "IPv4Settings": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["address", "gateway", "netmask"],
+        "properties": {
+          "address": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "gateway": {
+            "type": "string",
+            "format": "ipv4"
+          },
+          "netmask": {
+            "type": "string",
+            "format": "ipv4",
+            "description": "Contiguous netmask with prefix length 1 through 30."
+          }
+        }
+      },
+      "NetworkState": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "ipv4", "dns"],
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": ["dhcp", "static"]
+          },
+          "ipv4": {
+            "$ref": "#/components/schemas/IPv4Settings"
+          },
+          "dns": {
+            "type": "string",
+            "format": "ipv4"
+          }
+        }
+      },
+      "DhcpNetworkUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode"],
+        "properties": {
+          "mode": {
+            "const": "dhcp"
+          }
+        }
+      },
+      "StaticNetworkUpdate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode", "ipv4", "dns"],
+        "properties": {
+          "mode": {
+            "const": "static"
+          },
+          "ipv4": {
+            "$ref": "#/components/schemas/IPv4Settings"
+          },
+          "dns": {
+            "type": "string",
+            "format": "ipv4",
+            "description": "Required usable unicast main DNS address."
+          }
+        }
+      },
+      "NetworkUpdate": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DhcpNetworkUpdate"
+          },
+          {
+            "$ref": "#/components/schemas/StaticNetworkUpdate"
+          }
+        ]
+      },
+      "RestartInstruction": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scheduled", "delay_ms", "reconnect"],
+        "properties": {
+          "scheduled": {
+            "const": true
+          },
+          "delay_ms": {
+            "const": 1500
+          },
+          "reconnect": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "NetworkUpdateResponse": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "restart"],
+            "properties": {
+              "mode": {
+                "const": "dhcp"
+              },
+              "restart": {
+                "$ref": "#/components/schemas/RestartInstruction"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "ipv4", "dns", "restart"],
+            "properties": {
+              "mode": {
+                "const": "static"
+              },
+              "ipv4": {
+                "$ref": "#/components/schemas/IPv4Settings"
+              },
+              "dns": {
+                "type": "string",
+                "format": "ipv4"
+              },
+              "restart": {
+                "$ref": "#/components/schemas/RestartInstruction"
+              }
+            }
+          }
+        ]
+      },
       "Info": {
         "type": "object",
         "additionalProperties": false,
@@ -262,6 +525,7 @@
           "device_type",
           "firmware_version",
           "board_id",
+          "identity",
           "management_security",
           "capabilities"
         ],
@@ -276,6 +540,12 @@
             "description": "Stable board identifier suitable for disambiguating discovery results.",
             "type": "string",
             "pattern": "^[0-9a-f]{2}(:[0-9a-f]{2}){5}$"
+          },
+          "identity": {
+            "description": "Current user-settable label, or empty when unassigned. This allows CIDR discovery results to be matched independently of DHCP address.",
+            "type": "string",
+            "maxLength": 63,
+            "pattern": "^$|^(?! )[A-Za-z0-9._-](?:[A-Za-z0-9 ._-]{0,61}[A-Za-z0-9._-])?$"
           },
           "firmware_version": {
             "type": "string",
@@ -295,16 +565,63 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
+          "fc01_read_coils",
           "fc04_input_registers",
+          "fc05_write_single_coil",
           "persistent_config",
+          "persistent_identity",
+          "persistent_network_config",
+          "onboard_led",
           "encodings"
         ],
         "properties": {
+          "fc01_read_coils": {
+            "const": true
+          },
           "fc04_input_registers": {
+            "const": true
+          },
+          "fc05_write_single_coil": {
             "const": true
           },
           "persistent_config": {
             "const": true
+          },
+          "persistent_identity": {
+            "description": "The user identity is NVS-backed and independent of tester config reset scopes.",
+            "const": true
+          },
+          "persistent_network_config": {
+            "const": true
+          },
+          "onboard_led": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["coil_address", "gpio", "on_color", "rgb"],
+            "properties": {
+              "coil_address": {
+                "description": "Zero-based Modbus coil address accepted by FC01 and FC05.",
+                "const": 0
+              },
+              "gpio": {
+                "description": "Waveshare ESP32-S3-ETH onboard WS2812 data GPIO.",
+                "const": 21
+              },
+              "on_color": {
+                "const": "white"
+              },
+              "rgb": {
+                "description": "Modest on-state RGB intensity.",
+                "type": "array",
+                "prefixItems": [
+                  {"const": 32},
+                  {"const": 32},
+                  {"const": 32}
+                ],
+                "minItems": 3,
+                "maxItems": 3
+              }
+            }
           },
           "encodings": {
             "type": "array",
@@ -481,8 +798,10 @@
                   "malformed_json",
                   "incomplete_body",
                   "invalid_config",
+                  "invalid_identity",
                   "invalid_value",
                   "invalid_reset",
+                  "invalid_network",
                   "body_too_large",
                   "persistence_failed",
                   "not_found",
@@ -520,7 +839,7 @@
         }
       },
       "ValidationError": {
-        "description": "JSON is syntactically valid but violates the resource schema, a cross-field constraint, or the current generator mode. error.code is invalid_config, invalid_value, or invalid_reset according to the operation.",
+        "description": "JSON is syntactically valid but violates the resource schema, a cross-field constraint, address safety, or the current generator mode. error.code is invalid_config, invalid_identity, invalid_value, invalid_reset, or invalid_network according to the operation.",
         "content": {
           "application/json": {
             "schema": {

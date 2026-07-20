@@ -1,9 +1,10 @@
 # ESP32-S3 Modbus TCP simulator learning project
 
-The firmware prints `Hello World` once per second, obtains its address through
-W5500 Ethernet DHCP, accepts push-only application OTA updates on port 8080,
-and exposes a configurable FC04 measurement to Modbus TCP polling clients. A
-versioned HTTP API and standard-library Python CLI manage each tester board.
+The firmware prints `Hello World` once per second, uses persistent DHCP or
+static IPv4 on W5500 Ethernet, accepts push-only application OTA on port 8080,
+exposes persistent board identity and a configurable FC04 measurement, and maps
+the onboard WS2812 LED to Modbus coil zero through FC01/FC05. A versioned HTTP
+API and standard-library Python CLI manage each tester board.
 
 ## Target board
 
@@ -11,6 +12,7 @@ versioned HTTP API and standard-library Python CLI manage each tester board.
 - ESP32-S3R8 MCU with 8 MB PSRAM
 - W25Q128 16 MB external flash
 - Onboard W5500 10/100 Mbps Ethernet controller
+- One onboard WS2812 RGB LED on GPIO21
 
 The board identity and W5500 wiring are recorded in the Ethernet guide from the
 official Waveshare documentation.
@@ -37,6 +39,7 @@ idf.py build
 2. [Add application updates over Ethernet](docs/02_ETHERNET_OTA.md)
 3. [Expose simulated temperature with Modbus TCP](docs/03_MODBUS_TEMPERATURE_SERVER.md)
 4. [Configure and automate the Modbus tester](docs/MODBUS_TESTER_CLI.md)
+5. [Manage persistent DHCP/static IPv4](docs/04_NETWORK_CONFIGURATION.md)
 
 Complete the first guide before starting the second. OTA depends on a reliable
 Ethernet connection.

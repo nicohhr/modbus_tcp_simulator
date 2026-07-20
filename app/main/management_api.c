@@ -15,17 +15,24 @@
 #include <string.h>
 
 #include "cJSON.h"
+#include "board_identity.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_netif_ip_addr.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "modbus_server.h"
+#include "network_config.h"
+#include "onboard_led.h"
 #include "tester_config.h"
 
 /* Bound heap use and reject unexpectedly large management requests. */
 #define API_BODY_MAX 4096
 #define API_VERSION "v1"
 #define API_DEVICE_TYPE "modbus-tcp-tester"
+#define NETWORK_RESTART_DELAY_MS 1500
 
 /* Send already serialized JSON, primarily as the allocation-failure fallback. */
 static esp_err_t send_json_text(httpd_req_t *req, const char *status,
@@ -199,6 +206,40 @@ static cJSON *config_json(const tester_config_t *config)
     cJSON_AddNumberToObject(generator, "step", config->step);
     cJSON_AddNumberToObject(generator, "period_ms", config->period_ms);
     return root;
+}
+
+static void ipv4_string(esp_ip4_addr_t address, char output[16])
+{
+    snprintf(output, 16, IPSTR, IP2STR(&address));
+}
+
+static bool parse_ipv4_string(const char *text, esp_ip4_addr_t *address)
+{
+    char canonical[16];
+    if (esp_netif_str_to_ip4(text, address) != ESP_OK) {
+        return false;
+    }
+    ipv4_string(*address, canonical);
+    return strcmp(text, canonical) == 0;
+}
+
+/* Add the common network mode and IPv4 state fields to one JSON object. */
+static void add_network_fields(cJSON *root, network_mode_t mode,
+                               const esp_netif_ip_info_t *ipv4,
+                               esp_ip4_addr_t dns)
+{
+    char text[16];
+    cJSON_AddStringToObject(root, "mode",
+                            mode == NETWORK_MODE_STATIC ? "static" : "dhcp");
+    cJSON *ip = cJSON_AddObjectToObject(root, "ipv4");
+    ipv4_string(ipv4->ip, text);
+    cJSON_AddStringToObject(ip, "address", text);
+    ipv4_string(ipv4->gw, text);
+    cJSON_AddStringToObject(ip, "gateway", text);
+    ipv4_string(ipv4->netmask, text);
+    cJSON_AddStringToObject(ip, "netmask", text);
+    ipv4_string(dns, text);
+    cJSON_AddStringToObject(root, "dns", text);
 }
 
 /* Extract one finite JSON number; NaN/Infinity are never valid API values. */
@@ -415,6 +456,16 @@ static cJSON *value_json(void)
     return root;
 }
 
+/* Build the user-settable identity resource from a synchronized snapshot. */
+static cJSON *identity_json(void)
+{
+    char identity[BOARD_IDENTITY_STORAGE_SIZE];
+    board_identity_get(identity);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "identity", identity);
+    return root;
+}
+
 /* Board recognition endpoint used by concurrent CIDR discovery. */
 static esp_err_t info_handler(httpd_req_t *req)
 {
@@ -430,15 +481,68 @@ static esp_err_t info_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "api_version", API_VERSION);
     cJSON_AddStringToObject(root, "firmware_version", description->version);
     cJSON_AddStringToObject(root, "board_id", board_id);
+    char identity[BOARD_IDENTITY_STORAGE_SIZE];
+    board_identity_get(identity);
+    cJSON_AddStringToObject(root, "identity", identity);
     cJSON_AddStringToObject(root, "management_security", "unauthenticated_plaintext");
     cJSON *capabilities = cJSON_AddObjectToObject(root, "capabilities");
+    cJSON_AddBoolToObject(capabilities, "fc01_read_coils", true);
     cJSON_AddBoolToObject(capabilities, "fc04_input_registers", true);
+    cJSON_AddBoolToObject(capabilities, "fc05_write_single_coil", true);
     cJSON_AddBoolToObject(capabilities, "persistent_config", true);
+    cJSON_AddBoolToObject(capabilities, "persistent_identity", true);
+    cJSON_AddBoolToObject(capabilities, "persistent_network_config", true);
+    cJSON *led = cJSON_AddObjectToObject(capabilities, "onboard_led");
+    cJSON_AddNumberToObject(led, "coil_address", ONBOARD_LED_COIL_ADDRESS);
+    cJSON_AddNumberToObject(led, "gpio", ONBOARD_LED_GPIO);
+    cJSON_AddStringToObject(led, "on_color", "white");
+    cJSON *rgb = cJSON_AddArrayToObject(led, "rgb");
+    cJSON_AddItemToArray(rgb, cJSON_CreateNumber(ONBOARD_LED_ON_RED));
+    cJSON_AddItemToArray(rgb, cJSON_CreateNumber(ONBOARD_LED_ON_GREEN));
+    cJSON_AddItemToArray(rgb, cJSON_CreateNumber(ONBOARD_LED_ON_BLUE));
     cJSON *encodings = cJSON_AddArrayToObject(capabilities, "encodings");
     cJSON_AddItemToArray(encodings, cJSON_CreateString("uint16"));
     cJSON_AddItemToArray(encodings, cJSON_CreateString("int16"));
     cJSON_AddItemToArray(encodings, cJSON_CreateString("float32"));
     return send_json(req, "200 OK", root);
+}
+
+/* Return the user label independently of immutable board_id and tester config. */
+static esp_err_t identity_get_handler(httpd_req_t *req)
+{
+    return send_json(req, "200 OK", identity_json());
+}
+
+/* Strictly validate and persist a complete identity resource replacement. */
+static esp_err_t identity_put_handler(httpd_req_t *req)
+{
+    cJSON *root;
+    if (read_json_body(req, false, &root) != ESP_OK) return ESP_OK;
+    static const char *const identity_fields[] = {"identity"};
+    char validation_error[160];
+    bool valid = exact_fields(root, identity_fields, 1, "identity request",
+                              validation_error, sizeof(validation_error));
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "identity");
+    if (valid && !cJSON_IsString(item)) {
+        snprintf(validation_error, sizeof(validation_error), "identity must be a string");
+        valid = false;
+    }
+    if (valid) {
+        valid = board_identity_validate(item->valuestring, validation_error,
+                                        sizeof(validation_error));
+    }
+    if (!valid) {
+        cJSON_Delete(root);
+        return send_error(req, "422 Unprocessable Content", "invalid_identity",
+                          validation_error);
+    }
+    esp_err_t err = board_identity_set(item->valuestring);
+    cJSON_Delete(root);
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "persistence_failed",
+                          "identity could not be saved to NVS");
+    }
+    return send_json(req, "200 OK", identity_json());
 }
 
 /* Return the complete active persistent configuration resource. */
@@ -469,6 +573,164 @@ static esp_err_t config_put_handler(httpd_req_t *req)
     /* Notification returns quickly; the socket-owner task performs rebind. */
     modbus_server_reconfigure();
     return send_json(req, "200 OK", config_json(&config));
+}
+
+/* Return saved mode together with the currently active address and DNS state. */
+static esp_err_t network_get_handler(httpd_req_t *req)
+{
+    esp_netif_ip_info_t ipv4;
+    esp_ip4_addr_t dns;
+    esp_err_t err = network_config_get_runtime(&ipv4, &dns);
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "internal_error",
+                          "current Ethernet IPv4 state is unavailable");
+    }
+    cJSON *root = cJSON_CreateObject();
+    add_network_fields(root, network_config_mode(), &ipv4, dns);
+    return send_json(req, "200 OK", root);
+}
+
+/* Parse strict mode-specific network replacement bodies. */
+static bool parse_network_config(const cJSON *root, network_config_t *config,
+                                 char *error, size_t error_size)
+{
+    const cJSON *mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
+    if (!cJSON_IsString(mode)) {
+        snprintf(error, error_size, "mode must be dhcp or static");
+        return false;
+    }
+    memset(config, 0, sizeof(*config));
+    config->schema_version = NETWORK_CONFIG_SCHEMA_VERSION;
+    if (strcmp(mode->valuestring, "dhcp") == 0) {
+        static const char *const fields[] = {"mode"};
+        if (!exact_fields(root, fields, 1, "network request", error, error_size)) {
+            return false;
+        }
+        config->mode = NETWORK_MODE_DHCP;
+        return true;
+    }
+    if (strcmp(mode->valuestring, "static") != 0) {
+        snprintf(error, error_size, "mode must be dhcp or static");
+        return false;
+    }
+
+    static const char *const fields[] = {"mode", "ipv4", "dns"};
+    static const char *const ipv4_fields[] = {"address", "gateway", "netmask"};
+    if (!exact_fields(root, fields, 3, "network request", error, error_size)) {
+        return false;
+    }
+    const cJSON *ipv4 = cJSON_GetObjectItemCaseSensitive(root, "ipv4");
+    if (!cJSON_IsObject(ipv4) ||
+        !exact_fields(ipv4, ipv4_fields, 3, "network request.ipv4",
+                      error, error_size)) {
+        if (!cJSON_IsObject(ipv4)) {
+            snprintf(error, error_size, "ipv4 must be an object");
+        }
+        return false;
+    }
+
+    char address[16];
+    char gateway[16];
+    char netmask[16];
+    char dns[16];
+    if (!string_field(ipv4, "address", address, sizeof(address), error, error_size) ||
+        !string_field(ipv4, "gateway", gateway, sizeof(gateway), error, error_size) ||
+        !string_field(ipv4, "netmask", netmask, sizeof(netmask), error, error_size) ||
+        !string_field(root, "dns", dns, sizeof(dns), error, error_size)) {
+        return false;
+    }
+    if (!parse_ipv4_string(address, &config->ipv4.ip) ||
+        !parse_ipv4_string(gateway, &config->ipv4.gw) ||
+        !parse_ipv4_string(netmask, &config->ipv4.netmask) ||
+        !parse_ipv4_string(dns, &config->dns)) {
+        snprintf(error, error_size,
+                 "address, gateway, netmask, and dns must be dotted-decimal IPv4 strings");
+        return false;
+    }
+    config->mode = NETWORK_MODE_STATIC;
+    return network_config_validate(config, error, error_size);
+}
+
+static void network_restart_callback(void *argument)
+{
+    (void)argument;
+    esp_restart();
+}
+
+/* Persist next-boot mode, answer fully, then start a delayed restart timer. */
+static esp_err_t network_put_handler(httpd_req_t *req)
+{
+    cJSON *body;
+    if (read_json_body(req, false, &body) != ESP_OK) return ESP_OK;
+    network_config_t config;
+    char validation_error[192];
+    bool valid = parse_network_config(body, &config, validation_error,
+                                      sizeof(validation_error));
+    cJSON_Delete(body);
+    if (!valid) {
+        return send_error(req, "422 Unprocessable Content", "invalid_network",
+                          validation_error);
+    }
+
+    esp_timer_handle_t restart_timer;
+    const esp_timer_create_args_t timer_args = {
+        .callback = network_restart_callback,
+        .name = "network_restart",
+    };
+    if (esp_timer_create(&timer_args, &restart_timer) != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "internal_error",
+                          "could not schedule network restart");
+    }
+    esp_err_t err = network_config_save(&config);
+    if (err != ESP_OK) {
+        esp_timer_delete(restart_timer);
+        return send_error(req, "500 Internal Server Error", "persistence_failed",
+                          "network configuration could not be saved to NVS");
+    }
+
+    cJSON *response = cJSON_CreateObject();
+    cJSON_AddStringToObject(response, "mode",
+                            config.mode == NETWORK_MODE_STATIC ? "static" : "dhcp");
+    if (config.mode == NETWORK_MODE_STATIC) {
+        char text[16];
+        cJSON *ipv4 = cJSON_AddObjectToObject(response, "ipv4");
+        ipv4_string(config.ipv4.ip, text);
+        cJSON_AddStringToObject(ipv4, "address", text);
+        ipv4_string(config.ipv4.gw, text);
+        cJSON_AddStringToObject(ipv4, "gateway", text);
+        ipv4_string(config.ipv4.netmask, text);
+        cJSON_AddStringToObject(ipv4, "netmask", text);
+        ipv4_string(config.dns, text);
+        cJSON_AddStringToObject(response, "dns", text);
+    }
+    cJSON *restart = cJSON_AddObjectToObject(response, "restart");
+    cJSON_AddBoolToObject(restart, "scheduled", true);
+    cJSON_AddNumberToObject(restart, "delay_ms", NETWORK_RESTART_DELAY_MS);
+    if (config.mode == NETWORK_MODE_STATIC) {
+        char address[16];
+        char reconnect[80];
+        ipv4_string(config.ipv4.ip, address);
+        snprintf(reconnect, sizeof(reconnect), "http://%s:8080", address);
+        cJSON_AddStringToObject(restart, "reconnect", reconnect);
+    } else {
+        cJSON_AddStringToObject(
+            restart, "reconnect",
+            "Discover the DHCP-assigned address, then reconnect on port 8080.");
+    }
+
+    err = send_json(req, "200 OK", response);
+    if (err != ESP_OK) {
+        esp_timer_delete(restart_timer);
+        return err;
+    }
+    err = esp_timer_start_once(restart_timer,
+                               (uint64_t)NETWORK_RESTART_DELAY_MS * 1000U);
+    if (err != ESP_OK) {
+        ESP_LOGE("management_api", "could not start network restart timer: %s",
+                 esp_err_to_name(err));
+        esp_timer_delete(restart_timer);
+    }
+    return ESP_OK;
 }
 
 /* Return current engineering value, unit, and active generator mode. */
@@ -587,13 +849,17 @@ static esp_err_t not_found_handler(httpd_req_t *req, httpd_err_code_t error)
     return send_error(req, "404 Not Found", "not_found", "unknown management route");
 }
 
-/* Register all seven operations on the shared port-8080 HTTP server. */
+/* Register all 11 management operations on the shared port-8080 HTTP server. */
 esp_err_t management_api_register(httpd_handle_t server)
 {
     static const httpd_uri_t routes[] = {
         {.uri = "/api/v1/info", .method = HTTP_GET, .handler = info_handler},
+        {.uri = "/api/v1/identity", .method = HTTP_GET, .handler = identity_get_handler},
+        {.uri = "/api/v1/identity", .method = HTTP_PUT, .handler = identity_put_handler},
         {.uri = "/api/v1/config", .method = HTTP_GET, .handler = config_get_handler},
         {.uri = "/api/v1/config", .method = HTTP_PUT, .handler = config_put_handler},
+        {.uri = "/api/v1/network", .method = HTTP_GET, .handler = network_get_handler},
+        {.uri = "/api/v1/network", .method = HTTP_PUT, .handler = network_put_handler},
         {.uri = "/api/v1/value", .method = HTTP_GET, .handler = value_get_handler},
         {.uri = "/api/v1/value", .method = HTTP_PUT, .handler = value_put_handler},
         {.uri = "/api/v1/reset", .method = HTTP_POST, .handler = reset_handler},

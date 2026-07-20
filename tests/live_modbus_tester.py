@@ -5,8 +5,8 @@ Normal unittest discovery does not select this file. Run it deliberately:
 
   python3 tests/live_modbus_tester.py --host 192.168.30.77 --allow-write
 
-The suite changes persistent tester configuration and values, exercises reset,
-then restores the initial snapshot in a finally-style class cleanup. It never
+The suite changes persistent identity, tester configuration, values, and LED,
+exercises reset, then restores the initial snapshot in a finally-style class cleanup. It never
 uploads OTA firmware or reboots the board. A two-phase manual-reboot workflow is
 available through --persistence-prepare/--persistence-verify; prepare leaves a
 test profile active so the operator can reboot before running verify.
@@ -124,19 +124,81 @@ def modbus_read(config, transaction=0x4A31):
     return registers, raw, value
 
 
-def restore_snapshot(config, value):
-    """Restore exact original value and mode without assuming value is currently settable."""
+def modbus_exchange(config, pdu, transaction):
+    """Send one raw PDU and return its identity-checked response PDU."""
+
+    modbus = config["modbus"]
+    request = (
+        transaction.to_bytes(2, "big")
+        + b"\x00\x00"
+        + (len(pdu) + 1).to_bytes(2, "big")
+        + bytes((modbus["unit_id"],))
+        + pdu
+    )
+    with socket.create_connection(
+        (OPTIONS.host, modbus["port"]), timeout=OPTIONS.timeout
+    ) as connection:
+        connection.settimeout(OPTIONS.timeout)
+        connection.sendall(request)
+        mbap = cli.receive_exact(connection, 7)
+        response_transaction = int.from_bytes(mbap[0:2], "big")
+        protocol = int.from_bytes(mbap[2:4], "big")
+        length = int.from_bytes(mbap[4:6], "big")
+        unit = mbap[6]
+        response_pdu = cli.receive_exact(connection, length - 1)
+    if (response_transaction, protocol, unit) != (
+        transaction,
+        0,
+        modbus["unit_id"],
+    ):
+        raise AssertionError(f"invalid response MBAP: {mbap!r}")
+    return response_pdu
+
+
+def modbus_led_read(config, transaction=0x5A01):
+    """Read coil zero and validate production CLI FC01 response behavior."""
+
+    modbus = config["modbus"]
+    with socket.create_connection(
+        (OPTIONS.host, modbus["port"]), timeout=OPTIONS.timeout
+    ) as connection:
+        connection.settimeout(OPTIONS.timeout)
+        connection.sendall(cli.build_fc01_request(transaction, modbus["unit_id"]))
+        return cli.receive_fc01_response(connection, transaction, modbus["unit_id"])
+
+
+def modbus_led_write(config, on, transaction=0x5A02):
+    """Write coil zero and validate that FC05 echoes the request exactly."""
+
+    modbus = config["modbus"]
+    with socket.create_connection(
+        (OPTIONS.host, modbus["port"]), timeout=OPTIONS.timeout
+    ) as connection:
+        connection.settimeout(OPTIONS.timeout)
+        connection.sendall(
+            cli.build_fc05_request(transaction, modbus["unit_id"], on)
+        )
+        return cli.receive_fc05_response(
+            connection, transaction, modbus["unit_id"], on
+        )
+
+
+def restore_snapshot(config, value, identity):
+    """Restore exact config/value/identity without assuming value is currently settable."""
 
     # Make the held value settable first, restore it, then restore the exact mode.
-    temporary = copy.deepcopy(config)
-    temporary["generator"]["mode"] = "manual"
-    api("/api/v1/config", "PUT", temporary)
-    wait_for_listener(temporary["modbus"]["port"])
     try:
-        api("/api/v1/value", "PUT", {"value": value})
+        temporary = copy.deepcopy(config)
+        temporary["generator"]["mode"] = "manual"
+        api("/api/v1/config", "PUT", temporary)
+        wait_for_listener(temporary["modbus"]["port"])
+        try:
+            api("/api/v1/value", "PUT", {"value": value})
+        finally:
+            api("/api/v1/config", "PUT", config)
+            wait_for_listener(config["modbus"]["port"])
     finally:
-        api("/api/v1/config", "PUT", config)
-        wait_for_listener(config["modbus"]["port"])
+        api("/api/v1/identity", "PUT", {"identity": identity})
 
 
 class LiveBoardTests(unittest.TestCase):
@@ -150,7 +212,9 @@ class LiveBoardTests(unittest.TestCase):
             raise unittest.SkipTest("live tests require --host and --allow-write")
         cls.original_config = api("/api/v1/config")
         cls.original_value = api("/api/v1/value")["value"]
+        cls.original_identity = api("/api/v1/identity")["identity"]
         cli.validate_config(cls.original_config)
+        cls.original_led = modbus_led_read(cls.original_config)
         current_port = cls.original_config["modbus"]["port"]
         cls.test_port = OPTIONS.modbus_port or (1503 if current_port == 1502 else 1502)
         if cls.test_port == current_port:
@@ -162,7 +226,10 @@ class LiveBoardTests(unittest.TestCase):
 
         if hasattr(cls, "original_config"):
             try:
-                restore_snapshot(cls.original_config, cls.original_value)
+                restore_snapshot(
+                    cls.original_config, cls.original_value, cls.original_identity
+                )
+                modbus_led_write(cls.original_config, cls.original_led)
             except Exception as error:  # cleanup failure must remain prominent
                 print(f"LIVE TEST CLEANUP FAILED: {error}", file=sys.stderr)
                 raise
@@ -177,18 +244,60 @@ class LiveBoardTests(unittest.TestCase):
         self.assertEqual(info.get("device_type"), cli.DEVICE_TYPE)
         self.assertEqual(info.get("api_version"), cli.API_VERSION)
         self.assertIn("firmware_version", info)
+        self.assertEqual(info.get("identity"), self.original_identity)
+        capabilities = info.get("capabilities", {})
+        self.assertIs(capabilities.get("persistent_identity"), True)
+        self.assertIs(capabilities.get("persistent_network_config"), True)
+        self.assertIs(capabilities.get("fc01_read_coils"), True)
+        self.assertIs(capabilities.get("fc05_write_single_coil"), True)
+        self.assertEqual(capabilities.get("onboard_led", {}).get("coil_address"), 0)
+        self.assertEqual(api("/api/v1/identity"), {"identity": self.original_identity})
         self.assertEqual(cli.validate_config(api("/api/v1/config"))["schema_version"], 1)
         self.assertIsInstance(api("/api/v1/value").get("value"), (int, float))
+        network = cli.validate_network_state(api("/api/v1/network"))
+        self.assertIn(network["mode"], ("dhcp", "static"))
         status_body = api("/api/v1/status")
         self.assertEqual(status_body.get("status"), "ok")
         self.assertIsInstance(status_body.get("modbus"), dict)
+
+    def test_02_identity_contract_and_info_discovery_field(self):
+        """Set a label and reject every invalid resource shape without mutation."""
+
+        expected = {"identity": "live-test board_2"}
+        self.assertEqual(api("/api/v1/identity", "PUT", expected), expected)
+        self.assertEqual(api("/api/v1/identity"), expected)
+        self.assertEqual(api("/api/v1/info")["identity"], expected["identity"])
+        invalid = (
+            {},
+            {"identity": "valid", "unknown": True},
+            {"identity": 7},
+            {"identity": "bad/name"},
+            {"identity": " leading"},
+            {"identity": "A" * 64},
+        )
+        for candidate in invalid:
+            with self.subTest(candidate=candidate):
+                status, response, _raw = json_http(
+                    "/api/v1/identity", "PUT", candidate
+                )
+                assert_error(self, status, response, 422)
+                self.assertEqual(api("/api/v1/identity"), expected)
+        status, response, _raw = raw_http(
+            "/api/v1/identity",
+            "PUT",
+            b'{"identity":"first","identity":"second"}',
+        )
+        assert_error(self, status, response, 422)
+        self.assertEqual(api("/api/v1/identity"), expected)
 
     def test_02_malformed_json_unknown_route_and_invalid_value(self):
         """Confirm malformed/unknown/semantic failures use stable status and JSON."""
 
         for method, path in (
             ("PUT", "/api/v1/config"),
+            ("PUT", "/api/v1/identity"),
             ("PUT", "/api/v1/value"),
+            ("PUT", "/api/v1/network"),
             ("POST", "/api/v1/reset"),
         ):
             with self.subTest(method=method, path=path):
@@ -241,6 +350,40 @@ class LiveBoardTests(unittest.TestCase):
                 assert_error(self, status, response, expected_status)
                 self.assertEqual(api("/api/v1/config"), baseline)
 
+    def test_03b_invalid_network_matrix_is_atomic(self):
+        """Reject unsafe static resources without saving or triggering a restart."""
+
+        baseline = api("/api/v1/network")
+        cases = (
+            {"mode": "dhcp", "dns": "192.168.30.1"},
+            {"mode": "static"},
+            {
+                "mode": "static",
+                "ipv4": {
+                    "address": "192.168.30.0",
+                    "gateway": "192.168.30.1",
+                    "netmask": "255.255.255.0",
+                },
+                "dns": "192.168.30.1",
+            },
+            {
+                "mode": "static",
+                "ipv4": {
+                    "address": "192.168.30.80",
+                    "gateway": "192.168.31.1",
+                    "netmask": "255.255.255.0",
+                },
+                "dns": "224.0.0.1",
+            },
+        )
+        for candidate in cases:
+            with self.subTest(candidate=candidate):
+                status, response, _raw = json_http(
+                    "/api/v1/network", "PUT", candidate
+                )
+                assert_error(self, status, response, 422)
+                self.assertEqual(api("/api/v1/network"), baseline)
+
     def test_04_real_fc04_profiles_rebind_and_forced_reconnect(self):
         """Rebind and verify real uint16, int16, and float32 FC04 wire profiles."""
 
@@ -292,6 +435,7 @@ class LiveBoardTests(unittest.TestCase):
         config["generator"]["mode"] = "manual"
         api("/api/v1/config", "PUT", config)
         api("/api/v1/value", "PUT", {"value": config["measurement"]["maximum"]})
+        identity = api("/api/v1/identity")
         reset = api("/api/v1/reset", "POST", {"scope": "value"})
         self.assertEqual(reset, {"status": "reset", "scope": "value"})
         self.assertAlmostEqual(api("/api/v1/value")["value"], config["measurement"]["minimum"])
@@ -304,8 +448,32 @@ class LiveBoardTests(unittest.TestCase):
         self.assertEqual(default["measurement"]["encoding"]["type"], "uint16")
         self.assertEqual(default["modbus"]["register_count"], 1)
         self.assertEqual(api("/api/v1/status")["modbus"]["port"], default["modbus"]["port"])
+        self.assertEqual(api("/api/v1/identity"), identity)
 
-    def test_06_cli_discovery_recognizes_board(self):
+    def test_06_led_fc01_fc05_and_exception_contract(self):
+        """Verify LED feedback/write echo plus address, value, and length errors."""
+
+        config = api("/api/v1/config")
+        self.assertFalse(modbus_led_write(config, False, 0x5100))
+        self.assertFalse(modbus_led_read(config, 0x5101))
+        self.assertTrue(modbus_led_write(config, True, 0x5102))
+        self.assertTrue(modbus_led_read(config, 0x5103))
+
+        cases = (
+            (b"\x01\x00\x01\x00\x01", b"\x81\x02", "FC01 address"),
+            (b"\x01\x00\x00\x00\x02", b"\x81\x03", "FC01 quantity"),
+            (b"\x01\x00\x00", b"\x81\x03", "FC01 length"),
+            (b"\x05\x00\x01\xff\x00", b"\x85\x02", "FC05 address"),
+            (b"\x05\x00\x00\x12\x34", b"\x85\x03", "FC05 value"),
+            (b"\x05\x00\x00\xff", b"\x85\x03", "FC05 length"),
+            (b"\x03\x00\x00\x00\x01", b"\x83\x01", "unsupported function"),
+        )
+        for index, (request_pdu, expected, name) in enumerate(cases):
+            with self.subTest(case=name):
+                response = modbus_exchange(config, request_pdu, 0x5200 + index)
+                self.assertEqual(response, expected)
+
+    def test_07_cli_discovery_recognizes_board(self):
         """Run actual concurrent CIDR discovery when the caller supplies a network."""
 
         if not OPTIONS.cidr:
@@ -330,6 +498,7 @@ def persistence_prepare(path):
 
     original = api("/api/v1/config")
     original_value = api("/api/v1/value")["value"]
+    original_identity = api("/api/v1/identity")["identity"]
     expected = copy.deepcopy(original)
     expected["generator"].update({"mode": "manual", "period_ms": 2345})
     expected["modbus"]["unit_id"] = 23 if original["modbus"]["unit_id"] != 23 else 24
@@ -338,13 +507,17 @@ def persistence_prepare(path):
     wait_for_listener(expected["modbus"]["port"])
     held = expected["measurement"]["minimum"]
     api("/api/v1/value", "PUT", {"value": held})
+    expected_identity = "persistence-identity-test"
+    api("/api/v1/identity", "PUT", {"identity": expected_identity})
     state = {
         "host": OPTIONS.host,
         "http_port": OPTIONS.http_port,
         "original_config": original,
         "original_value": original_value,
+        "original_identity": original_identity,
         "expected_config": expected,
         "expected_value": held,
+        "expected_identity": expected_identity,
     }
     Path(path).write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"prepared persistent profile; reboot the board, then run --persistence-verify {path}")
@@ -363,12 +536,19 @@ def persistence_verify(path):
         actual_value = api("/api/v1/value")["value"]
         if abs(actual_value - state["expected_value"]) > 1e-5:
             raise AssertionError(f"value did not persist: {actual_value!r}")
+        actual_identity = api("/api/v1/identity")["identity"]
+        if actual_identity != state["expected_identity"]:
+            raise AssertionError(f"identity did not persist: {actual_identity!r}")
         _registers, _raw, modbus_value = modbus_read(actual)
         if abs(modbus_value - state["expected_value"]) > 1e-3:
             raise AssertionError(f"FC04 value after reboot differs: {modbus_value!r}")
-        print("persistent config/value and FC04 verified after reboot")
+        print("persistent config/value/identity and FC04 verified after reboot")
     finally:
-        restore_snapshot(state["original_config"], state["original_value"])
+        restore_snapshot(
+            state["original_config"],
+            state["original_value"],
+            state["original_identity"],
+        )
 
 
 def parse_args(argv):

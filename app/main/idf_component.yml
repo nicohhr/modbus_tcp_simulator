@@ -16,5 +16,7 @@ dependencies:
   #   public: true
   # Pinned board Ethernet MAC/PHY driver used by app.c.
   espressif/w5500: =2.0.0
+  # ESP-IDF-supported RMT driver for the onboard WS2812 on GPIO21.
+  espressif/led_strip: =3.0.3
   # ESP-IDF 6.0.2 image does not bundle cJSON; pin the registry component.
   espressif/cjson: =1.7.19~2

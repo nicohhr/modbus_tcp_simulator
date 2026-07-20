@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://modbus-tester.local/schemas/tester-identity-v1.json",
+  "title": "Modbus TCP tester user identity v1",
+  "description": "Persistent user-settable label stored independently from the immutable MAC-derived board_id and tester configuration. An empty identity clears the label. OTA and tester config/value resets preserve this resource.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["identity"],
+  "properties": {
+    "identity": {
+      "description": "Empty or a label of at most 63 ASCII bytes. Non-empty labels cannot begin or end with a space.",
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^$|^(?! )[A-Za-z0-9._-](?:[A-Za-z0-9 ._-]{0,61}[A-Za-z0-9._-])?$",
+      "default": ""
+    }
+  },
+  "examples": [
+    {"identity": "rack-2 boiler room"},
+    {"identity": ""}
+  ]
+}

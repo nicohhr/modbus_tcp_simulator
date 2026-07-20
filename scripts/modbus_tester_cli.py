@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Manage and poll an ESP32 Modbus TCP tester using only the Python standard library.
 
-Management commands use the versioned JSON API on port 8080. ``poll`` first
-downloads that board's configuration, then opens a separate Modbus TCP client
-connection and validates the complete MBAP/FC04 response before decoding it.
+Management commands use the versioned JSON API on port 8080. Protocol commands
+download that board's configuration, then validate complete Modbus TCP MBAP and
+PDU responses for the FC01/FC04/FC05 operations they issue.
 The board always remains a server; this CLI chooses the board to control.
 
 Exit codes: 0 success, 2 command-line usage, 3 network failure, 4 HTTP API
@@ -40,6 +40,9 @@ EXIT_INTERRUPT = 130
 DEVICE_TYPE = "modbus-tcp-tester"
 API_VERSION = "v1"
 MAX_HTTP_BODY = 1024 * 1024
+IDENTITY_MAX_BYTES = 63
+IDENTITY_ALLOWED_PUNCTUATION = " ._-"
+LED_COIL_ADDRESS = 0
 
 
 class CliError(Exception):
@@ -171,6 +174,35 @@ def _require_exact_fields(
         if extra:
             parts.append(f"unknown {', '.join(extra)}")
         raise ValidationError(f"{path} fields are invalid: {'; '.join(parts)}")
+
+
+def _identity_validation_error(identity: Any) -> str | None:
+    """Return the shared firmware/CLI identity validation reason, if any."""
+
+    if not isinstance(identity, str):
+        return "identity must be a string"
+    if len(identity.encode("utf-8")) > IDENTITY_MAX_BYTES:
+        return "identity must be at most 63 bytes"
+    if identity and (identity.startswith(" ") or identity.endswith(" ")):
+        return "identity must not begin or end with a space"
+    if any(
+        not (
+            character.isascii()
+            and (character.isalnum() or character in IDENTITY_ALLOWED_PUNCTUATION)
+        )
+        for character in identity
+    ):
+        return "identity may contain only ASCII letters, digits, spaces, '.', '_', and '-'"
+    return None
+
+
+def validate_identity(identity: Any) -> str:
+    """Validate a user-settable board label before sending a mutating request."""
+
+    error = _identity_validation_error(identity)
+    if error is not None:
+        raise ValidationError(error)
+    return identity
 
 
 def validate_config(config: Any) -> dict[str, Any]:
@@ -369,6 +401,87 @@ def validate_value(value: Any, config: dict[str, Any] | None = None) -> float | 
     return numeric
 
 
+def _ipv4(value: Any, name: str) -> ipaddress.IPv4Address:
+    """Parse one strict dotted-decimal IPv4 string without coercion."""
+
+    if not isinstance(value, str):
+        raise ValidationError(f"{name} must be a dotted-decimal IPv4 string")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as error:
+        raise ValidationError(f"{name} must be a dotted-decimal IPv4 string") from error
+    if not isinstance(address, ipaddress.IPv4Address) or str(address) != value:
+        raise ValidationError(f"{name} must be a canonical dotted-decimal IPv4 string")
+    return address
+
+
+def _safe_unicast(address: ipaddress.IPv4Address, name: str) -> None:
+    """Reject zero-net, loopback, multicast, and reserved high addresses."""
+
+    first_octet = int(address) >> 24
+    if first_octet in (0, 127) or first_octet >= 224:
+        raise ValidationError(f"{name} must be a usable unicast IPv4 address")
+
+
+def validate_network_update(value: Any) -> dict[str, Any]:
+    """Validate the strict mode-specific PUT /network resource."""
+
+    if not isinstance(value, dict):
+        raise ValidationError("network configuration must be a JSON object")
+    mode = value.get("mode")
+    if mode == "dhcp":
+        _require_exact_fields(value, {"mode"}, "network")
+        return {"mode": "dhcp"}
+    if mode != "static":
+        raise ValidationError("network.mode must be dhcp or static")
+
+    _require_exact_fields(value, {"mode", "ipv4", "dns"}, "network")
+    ipv4 = _object_member(value, "ipv4", "network")
+    _require_exact_fields(ipv4, {"address", "gateway", "netmask"}, "network.ipv4")
+    address = _ipv4(ipv4.get("address"), "network.ipv4.address")
+    gateway = _ipv4(ipv4.get("gateway"), "network.ipv4.gateway")
+    netmask = _ipv4(ipv4.get("netmask"), "network.ipv4.netmask")
+    dns = _ipv4(value.get("dns"), "network.dns")
+    _safe_unicast(address, "network.ipv4.address")
+    _safe_unicast(gateway, "network.ipv4.gateway")
+    _safe_unicast(dns, "network.dns")
+    try:
+        network = ipaddress.IPv4Network(f"{address}/{netmask}", strict=False)
+    except ValueError as error:
+        raise ValidationError(
+            "network.ipv4.netmask must be a contiguous IPv4 netmask"
+        ) from error
+    if not 1 <= network.prefixlen <= 30:
+        raise ValidationError("network.ipv4.netmask prefix length must be from 1 to 30")
+    if address in (network.network_address, network.broadcast_address):
+        raise ValidationError("network.ipv4.address cannot be the network or broadcast address")
+    if gateway not in network:
+        raise ValidationError("network.ipv4.gateway must be in the address subnet")
+    if gateway in (network.network_address, network.broadcast_address) or gateway == address:
+        raise ValidationError("network.ipv4.gateway must be a distinct usable subnet host")
+    return copy.deepcopy(value)
+
+
+def validate_network_state(value: Any) -> dict[str, Any]:
+    """Validate GET /network's active mode and runtime IPv4/DNS snapshot."""
+
+    if not isinstance(value, dict):
+        raise ProtocolError("network response must be a JSON object")
+    try:
+        _require_exact_fields(value, {"mode", "ipv4", "dns"}, "network")
+        if value.get("mode") not in ("dhcp", "static"):
+            raise ValidationError("network.mode must be dhcp or static")
+        ipv4 = _object_member(value, "ipv4", "network")
+        _require_exact_fields(ipv4, {"address", "gateway", "netmask"}, "network.ipv4")
+        _ipv4(ipv4.get("address"), "network.ipv4.address")
+        _ipv4(ipv4.get("gateway"), "network.ipv4.gateway")
+        _ipv4(ipv4.get("netmask"), "network.ipv4.netmask")
+        _ipv4(value.get("dns"), "network.dns")
+    except ValidationError as error:
+        raise ProtocolError(f"invalid network response: {error}") from error
+    return copy.deepcopy(value)
+
+
 def _host_for_url(host: str) -> str:
     """Validate a bare host and add URL brackets only for a valid IPv6 address."""
 
@@ -462,7 +575,7 @@ def api_request(
 
 
 def validate_info(info: Any) -> dict[str, Any]:
-    """Recognize only this tester device/API pair during direct calls/discovery."""
+    """Recognize this API and normalize pre-identity v1 firmware to an empty label."""
 
     if not isinstance(info, dict):
         raise ProtocolError("info response must be a JSON object")
@@ -470,7 +583,13 @@ def validate_info(info: Any) -> dict[str, Any]:
         raise ProtocolError(
             f"endpoint is not a {DEVICE_TYPE} implementing API {API_VERSION}"
         )
-    return info
+    normalized = copy.deepcopy(info)
+    identity = normalized.get("identity", "")
+    error = _identity_validation_error(identity)
+    if error is not None:
+        raise ProtocolError(f"info response {error}")
+    normalized["identity"] = identity
+    return normalized
 
 
 def receive_exact(connection: socket.socket, length: int) -> bytes:
@@ -506,24 +625,42 @@ def build_fc04_request(
     )
 
 
-def receive_fc04_response(
+def build_fc01_request(transaction_id: int, unit_id: int) -> bytes:
+    """Build a Read Coils request for the fixed onboard-LED coil zero."""
+
+    return struct.pack(
+        ">HHHBBHH", transaction_id, 0, 6, unit_id, 0x01, LED_COIL_ADDRESS, 1
+    )
+
+
+def build_fc05_request(transaction_id: int, unit_id: int, on: bool) -> bytes:
+    """Build a Write Single Coil request using the only two legal FC05 values."""
+
+    return struct.pack(
+        ">HHHBBHH",
+        transaction_id,
+        0,
+        6,
+        unit_id,
+        0x05,
+        LED_COIL_ADDRESS,
+        0xFF00 if on else 0x0000,
+    )
+
+
+def receive_modbus_pdu(
     connection: socket.socket,
     expected_transaction_id: int,
     expected_unit_id: int,
-    expected_register_count: int,
-) -> list[int]:
-    """Receive and validate MBAP identity plus exact FC04 response shape."""
+    expected_function: int,
+) -> bytes:
+    """Receive one response and validate common MBAP identity and exceptions."""
 
-    # MBAP is transaction(2), protocol(2), length(2), and unit(1).
     mbap = receive_exact(connection, 7)
     transaction_id, protocol_id, length, unit_id = struct.unpack(">HHHB", mbap)
-    expected_byte_count = expected_register_count * 2
-    expected_length = expected_byte_count + 3
     if not 2 <= length <= 254:
         raise ProtocolError(f"invalid MBAP length {length}")
-    # MBAP length includes unit ID already read, leaving length-1 PDU bytes.
     pdu = receive_exact(connection, length - 1)
-
     if transaction_id != expected_transaction_id:
         raise ProtocolError(
             f"transaction {transaction_id}, expected {expected_transaction_id}"
@@ -532,20 +669,76 @@ def receive_fc04_response(
         raise ProtocolError(f"protocol id {protocol_id}, expected 0")
     if unit_id != expected_unit_id:
         raise ProtocolError(f"unit id {unit_id}, expected {expected_unit_id}")
-    if len(pdu) == 2 and pdu[0] == 0x84:
+    if len(pdu) == 2 and pdu[0] == (expected_function | 0x80):
         raise ProtocolError(f"Modbus exception 0x{pdu[1]:02x}")
-    if length != expected_length or len(pdu) != expected_length - 1:
+    if not pdu or pdu[0] != expected_function:
+        actual = "empty" if not pdu else f"0x{pdu[0]:02x}"
+        raise ProtocolError(
+            f"function {actual}, expected 0x{expected_function:02x}"
+        )
+    return pdu
+
+
+def receive_fc04_response(
+    connection: socket.socket,
+    expected_transaction_id: int,
+    expected_unit_id: int,
+    expected_register_count: int,
+) -> list[int]:
+    """Receive and validate MBAP identity plus exact FC04 response shape."""
+
+    pdu = receive_modbus_pdu(
+        connection, expected_transaction_id, expected_unit_id, 0x04
+    )
+    expected_byte_count = expected_register_count * 2
+    expected_length = expected_byte_count + 3
+    length = len(pdu) + 1
+    if length != expected_length:
         raise ProtocolError(
             f"FC04 response length {length}, expected {expected_length}"
         )
-    if pdu[0] != 0x04:
-        raise ProtocolError(f"function 0x{pdu[0]:02x}, expected 0x04")
     if pdu[1] != expected_byte_count:
         raise ProtocolError(
             f"byte count {pdu[1]}, expected {expected_byte_count}"
         )
     # Return transport-level 16-bit words; decode_registers applies contract order.
     return list(struct.unpack(f">{expected_register_count}H", pdu[2:]))
+
+
+def receive_fc01_response(
+    connection: socket.socket, expected_transaction_id: int, expected_unit_id: int
+) -> bool:
+    """Validate the exact one-byte FC01 feedback response for coil zero."""
+
+    pdu = receive_modbus_pdu(
+        connection, expected_transaction_id, expected_unit_id, 0x01
+    )
+    if len(pdu) != 3:
+        raise ProtocolError(f"FC01 response length {len(pdu) + 1}, expected 4")
+    if pdu[1] != 1:
+        raise ProtocolError(f"byte count {pdu[1]}, expected 1")
+    if pdu[2] not in (0x00, 0x01):
+        raise ProtocolError("FC01 response contains nonzero padding bits")
+    return pdu[2] == 0x01
+
+
+def receive_fc05_response(
+    connection: socket.socket,
+    expected_transaction_id: int,
+    expected_unit_id: int,
+    expected_on: bool,
+) -> bool:
+    """Require FC05 success to echo the requested coil address and raw value."""
+
+    pdu = receive_modbus_pdu(
+        connection, expected_transaction_id, expected_unit_id, 0x05
+    )
+    expected = struct.pack(
+        ">BHH", 0x05, LED_COIL_ADDRESS, 0xFF00 if expected_on else 0x0000
+    )
+    if pdu != expected:
+        raise ProtocolError("FC05 response did not echo the request")
+    return expected_on
 
 
 def decode_registers(registers: Sequence[int], config: dict[str, Any]) -> tuple[Any, float]:
@@ -681,7 +874,7 @@ def command_discover(args: argparse.Namespace) -> list[dict[str, Any]]:
             info = api_request(
                 str(address), args.http_port, "/api/v1/info", args.timeout
             )
-            validate_info(info)
+            info = validate_info(info)
             return {"host": str(address), "http_port": args.http_port, "info": info}
         except CliError:
             return None
@@ -703,6 +896,41 @@ def command_info(args: argparse.Namespace) -> dict[str, Any]:
 
     return validate_info(
         api_request(args.host, args.http_port, "/api/v1/info", args.timeout)
+    )
+
+
+def _identity_response(result: Any) -> dict[str, str]:
+    """Validate the exact identity resource shape returned by the board."""
+
+    if not isinstance(result, dict) or set(result) != {"identity"}:
+        raise ProtocolError("identity response must contain only the identity field")
+    error = _identity_validation_error(result.get("identity"))
+    if error is not None:
+        raise ProtocolError(f"identity response {error}")
+    return result
+
+
+def command_get_identity(args: argparse.Namespace) -> dict[str, str]:
+    """Fetch the persistent user-settable board label."""
+
+    return _identity_response(
+        api_request(args.host, args.http_port, "/api/v1/identity", args.timeout)
+    )
+
+
+def command_set_identity(args: argparse.Namespace) -> dict[str, str]:
+    """Validate and replace the persistent user-settable board label."""
+
+    identity = validate_identity(args.identity)
+    return _identity_response(
+        api_request(
+            args.host,
+            args.http_port,
+            "/api/v1/identity",
+            args.timeout,
+            method="PUT",
+            body={"identity": identity},
+        )
     )
 
 
@@ -810,6 +1038,129 @@ def command_status(args: argparse.Namespace) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise ProtocolError("status response must be a JSON object")
     return result
+
+
+def command_get_network(args: argparse.Namespace) -> dict[str, Any]:
+    """Fetch the selected mode and currently active Ethernet IPv4 state."""
+
+    result = api_request(args.host, args.http_port, "/api/v1/network", args.timeout)
+    return validate_network_state(result)
+
+
+def command_set_network(args: argparse.Namespace) -> dict[str, Any]:
+    """Persist a strict DHCP/static replacement that causes a delayed restart."""
+
+    static_values = (args.address, args.gateway, args.netmask, args.dns)
+    if args.mode == "dhcp":
+        if any(value is not None for value in static_values):
+            raise ValidationError("DHCP mode does not accept static address options")
+        update = {"mode": "dhcp"}
+    else:
+        if any(value is None for value in static_values):
+            raise ValidationError(
+                "static mode requires --address, --gateway, --netmask, and --dns"
+            )
+        update = {
+            "mode": "static",
+            "ipv4": {
+                "address": args.address,
+                "gateway": args.gateway,
+                "netmask": args.netmask,
+            },
+            "dns": args.dns,
+        }
+    update = validate_network_update(update)
+    result = api_request(
+        args.host,
+        args.http_port,
+        "/api/v1/network",
+        args.timeout,
+        method="PUT",
+        body=update,
+    )
+    if not isinstance(result, dict) or result.get("mode") != args.mode:
+        raise ProtocolError("network update response has the wrong mode")
+    restart = result.get("restart")
+    if (
+        not isinstance(restart, dict)
+        or set(restart) != {"scheduled", "delay_ms", "reconnect"}
+        or restart.get("scheduled") is not True
+        or not isinstance(restart.get("delay_ms"), int)
+        or isinstance(restart.get("delay_ms"), bool)
+        or restart["delay_ms"] <= 0
+        or not isinstance(restart.get("reconnect"), str)
+        or not restart["reconnect"]
+    ):
+        raise ProtocolError("network update response has invalid restart instructions")
+    expected = {"mode", "restart"} if args.mode == "dhcp" else {
+        "mode", "ipv4", "dns", "restart"
+    }
+    if set(result) != expected:
+        raise ProtocolError("network update response fields do not match its mode")
+    if args.mode == "static":
+        try:
+            validate_network_update(
+                {key: result[key] for key in ("mode", "ipv4", "dns")}
+            )
+        except ValidationError as error:
+            raise ProtocolError(f"invalid network update response: {error}") from error
+    return result
+
+
+def _led_exchange(args: argparse.Namespace, on: bool | None) -> dict[str, Any]:
+    """Read or write the fixed LED coil using the board's current port/unit."""
+
+    config = get_config(args)
+    modbus = config["modbus"]
+    transaction_id = 1
+    connection: socket.socket | None = None
+    try:
+        connection = socket.create_connection(
+            (args.host, modbus["port"]), timeout=args.timeout
+        )
+        connection.settimeout(args.timeout)
+        if on is None:
+            connection.sendall(build_fc01_request(transaction_id, modbus["unit_id"]))
+            state = receive_fc01_response(
+                connection, transaction_id, modbus["unit_id"]
+            )
+            function_code = 1
+        else:
+            connection.sendall(
+                build_fc05_request(transaction_id, modbus["unit_id"], on)
+            )
+            state = receive_fc05_response(
+                connection, transaction_id, modbus["unit_id"], on
+            )
+            function_code = 5
+    except CliError:
+        raise
+    except (ConnectionError, TimeoutError, socket.timeout, OSError) as error:
+        raise NetworkError(f"Modbus LED operation failed: {error}") from error
+    finally:
+        if connection is not None:
+            connection.close()
+    return {
+        "host": args.host,
+        "modbus_port": modbus["port"],
+        "transaction_id": transaction_id,
+        "unit_id": modbus["unit_id"],
+        "function_code": function_code,
+        "coil_address": LED_COIL_ADDRESS,
+        "led": state,
+    }
+
+
+def command_read_led(args: argparse.Namespace) -> dict[str, Any]:
+    """Read onboard LED feedback through FC01."""
+
+    return _led_exchange(args, None)
+
+
+def command_write_led(args: argparse.Namespace) -> dict[str, Any]:
+    """Set the onboard LED through FC05 and validate the mandatory echo."""
+
+    return _led_exchange(args, args.state == "on")
 
 
 def poll(args: argparse.Namespace) -> int:
@@ -939,13 +1290,23 @@ def build_parser() -> ArgumentParser:
 
     for name, help_text in (
         ("info", "show board identity and API information"),
+        ("get-identity", "show the persistent user-settable board label"),
         ("get-config", "show the complete persistent configuration"),
         ("get-value", "show the current engineering value"),
+        ("get-network", "show Ethernet mode and current IPv4 state"),
         ("status", "show runtime status"),
+        ("read-led", "read onboard LED coil zero with FC01"),
     ):
         command = subparsers.add_parser(name, help=help_text)
         _add_common_options(command, True)
         command.add_argument("host")
+
+    set_identity = subparsers.add_parser(
+        "set-identity", help="replace the persistent user-settable board label"
+    )
+    _add_common_options(set_identity, True)
+    set_identity.add_argument("host")
+    set_identity.add_argument("identity", help="empty or a valid label of at most 63 bytes")
 
     configure = subparsers.add_parser("configure", help="replace or update configuration")
     _add_common_options(configure, True)
@@ -972,6 +1333,24 @@ def build_parser() -> ArgumentParser:
     _add_common_options(set_value, True)
     set_value.add_argument("host")
     set_value.add_argument("value", type=float)
+
+    set_network = subparsers.add_parser(
+        "set-network", help="select persistent DHCP or static IPv4 mode and restart"
+    )
+    _add_common_options(set_network, True)
+    set_network.add_argument("host", help="currently reachable board address")
+    set_network.add_argument("mode", choices=("dhcp", "static"))
+    set_network.add_argument("--address")
+    set_network.add_argument("--gateway")
+    set_network.add_argument("--netmask")
+    set_network.add_argument("--dns")
+
+    write_led = subparsers.add_parser(
+        "write-led", help="write onboard LED coil zero with FC05"
+    )
+    _add_common_options(write_led, True)
+    write_led.add_argument("host")
+    write_led.add_argument("state", choices=("on", "off"))
 
     reset = subparsers.add_parser("reset", help="reset config, value, or both")
     _add_common_options(reset, True)
@@ -1051,10 +1430,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         handlers = {
             "discover": command_discover,
             "info": command_info,
+            "get-identity": command_get_identity,
+            "set-identity": command_set_identity,
             "get-config": get_config,
             "configure": command_configure,
             "get-value": command_get_value,
+            "get-network": command_get_network,
+            "set-network": command_set_network,
             "set-value": command_set_value,
+            "read-led": command_read_led,
+            "write-led": command_write_led,
             "reset": command_reset,
             "status": command_status,
         }

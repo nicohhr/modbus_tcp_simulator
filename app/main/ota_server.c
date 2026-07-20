@@ -169,8 +169,8 @@ esp_err_t ota_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = OTA_SERVER_PORT;
     config.stack_size = OTA_SERVER_STACK_SIZE;
-    /* health + OTA + seven management operations require more than default 8. */
-    config.max_uri_handlers = 12;
+    /* Health + OTA + 11 management operations require 13 handler slots. */
+    config.max_uri_handlers = 16;
     /* Leave lwIP descriptors for the Modbus listener and its two clients. */
     config.max_open_sockets = 3;
     config.lru_purge_enable = true;

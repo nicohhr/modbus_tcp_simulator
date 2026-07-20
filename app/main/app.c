@@ -2,11 +2,12 @@
  * Application entry point and W5500 Ethernet bring-up.
  *
  * Startup order matters:
- *   1. NVS is initialized so tester_config can load persistent state.
- *   2. ESP networking/event infrastructure is created.
- *   3. The Modbus tasks start, but wait for a usable DHCP address.
- *   4. The W5500 driver and Ethernet netif start DHCP.
- *   5. The DHCP callback enables Modbus and starts HTTP management/OTA.
+ *   1. NVS is initialized so identity, network, and tester state can load.
+ *   2. The identity, network, and LED modules initialize before any server.
+ *   3. ESP networking/event infrastructure is created.
+ *   4. The Modbus tasks start, but wait for a usable Ethernet address.
+ *   5. Saved DHCP/static mode is applied before W5500 Ethernet starts.
+ *   6. Address/link events enable Modbus and HTTP management/OTA.
  *
  * The final loop deliberately remains independent and prints "Hello World"
  * once per second. It is a simple serial heartbeat proving that networking,
@@ -36,7 +37,10 @@
 #include "esp_mac.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "board_identity.h"
 #include "modbus_server.h"
+#include "network_config.h"
+#include "onboard_led.h"
 #include "ota_server.h"
 
 /* Waveshare ESP32-S3-ETH revision-specific W5500 wiring. */
@@ -52,6 +56,7 @@ static const char *ETH_TAG = "eth_sys";
 
 /* Ethernet MAC derived from the ESP32's factory-programmed base address. */
 static uint8_t mac_add[6];
+static esp_netif_t *eth_netif;
 
 /* SPI bus pins and transfer size shared with the W5500 MAC driver. */
 spi_bus_config_t w5500_bus_config = {
@@ -170,10 +175,21 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     return ESP_OK;
 }
 
-/*
- * Ethernet link-state callback. Keep event callbacks short: they only log,
- * update the Modbus task's event bit, and notify that task to close sockets.
- */
+/* Enable address-dependent services after DHCP acquisition or static link-up. */
+static void network_became_ready(const esp_netif_ip_info_t *ip_info)
+{
+    ESP_LOGI(ETH_TAG, "IP: " IPSTR, IP2STR(&ip_info->ip));
+    ESP_LOGI(ETH_TAG, "Gateway: " IPSTR, IP2STR(&ip_info->gw));
+    ESP_LOGI(ETH_TAG, "Netmask: " IPSTR, IP2STR(&ip_info->netmask));
+    modbus_server_set_network_ready(true);
+
+    esp_err_t err = ota_server_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(ETH_TAG, "Could not start OTA server: %s", esp_err_to_name(err));
+    }
+}
+
+/* Ethernet link state is the readiness lifecycle for preconfigured static IP. */
 void eth_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data) {
     switch (event_id) {
 
@@ -183,6 +199,17 @@ void eth_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_i
 
         case ETHERNET_EVENT_CONNECTED:
             ESP_LOGI(ETH_TAG, "ethernet connected");
+            if (network_config_mode() == NETWORK_MODE_STATIC) {
+                esp_netif_ip_info_t ipv4;
+                esp_ip4_addr_t dns;
+                esp_err_t err = network_config_get_runtime(&ipv4, &dns);
+                if (err == ESP_OK) {
+                    network_became_ready(&ipv4);
+                } else {
+                    ESP_LOGE(ETH_TAG, "Could not read static IPv4 state: %s",
+                             esp_err_to_name(err));
+                }
+            }
             break;
 
         case ETHERNET_EVENT_DISCONNECTED:
@@ -198,30 +225,22 @@ void eth_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_i
 }
 
 /*
- * DHCP success means the board is actually addressable. Enable the Modbus
- * listener and start the shared HTTP service only after an address exists.
+ * DHCP success means the board is actually addressable. Static mode instead
+ * becomes ready from ETHERNET_EVENT_CONNECTED after its address is configured.
  */
 void dhcp_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data){
+    if (network_config_mode() != NETWORK_MODE_DHCP) {
+        return;
+    }
     /* ESP-IDF supplies the acquired address, gateway, and netmask here. */
     ip_event_got_ip_t *casted_event_data = event_data;
-
-    /* These logs are the authoritative way to find the current DHCP address. */
-    ESP_LOGI(ETH_TAG, "IP: " IPSTR, IP2STR(&casted_event_data->ip_info.ip));
-    ESP_LOGI(ETH_TAG, "Gateway: " IPSTR, IP2STR(&casted_event_data->ip_info.gw));
-    ESP_LOGI(ETH_TAG, "Netmask: " IPSTR, IP2STR(&casted_event_data->ip_info.netmask));
-
-    modbus_server_set_network_ready(true);
-
-    esp_err_t err = ota_server_start();
-    if (err != ESP_OK) {
-        ESP_LOGE(ETH_TAG, "Could not start OTA server: %s", esp_err_to_name(err));
-    }
+    network_became_ready(&casted_event_data->ip_info);
 }
 
-/* Stop accepting/serving Modbus traffic as soon as DHCP loses the address. */
+/* Stop accepting/serving Modbus traffic as soon as an address is lost. */
 void lost_ip_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
-    ESP_LOGI(ETH_TAG, "DHCP address lost");
+    ESP_LOGI(ETH_TAG, "Ethernet address lost");
     modbus_server_set_network_ready(false);
 }
 
@@ -229,7 +248,12 @@ void lost_ip_event_handler(void *handler_arg, esp_event_base_t base, int32_t eve
  * Attach the installed Ethernet driver to an ESP network interface.
  * The glue translates Ethernet driver events/packets into esp-netif/lwIP.
  */
-static esp_err_t create_eth_netif(esp_eth_handle_t out_handle){
+static esp_err_t create_eth_netif(esp_eth_handle_t out_handle,
+                                  esp_netif_t **out_netif){
+    if (out_netif == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    *out_netif = NULL;
     /* Default Ethernet netif enables a DHCP client. */
     esp_netif_config_t netif_config = ESP_NETIF_DEFAULT_ETH();
 
@@ -256,6 +280,7 @@ static esp_err_t create_eth_netif(esp_eth_handle_t out_handle){
         return err;
     }
 
+    *out_netif = netif;
     return ESP_OK;
 }
 
@@ -288,11 +313,14 @@ void app_main(void)
 {
     /* Fail fast on boot-critical initialization errors. */
     ESP_ERROR_CHECK(init_nvs());
+    ESP_ERROR_CHECK(board_identity_init());
+    ESP_ERROR_CHECK(network_config_init());
+    ESP_ERROR_CHECK(onboard_led_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     ESP_ERROR_CHECK(modbus_server_start());
     ESP_ERROR_CHECK(w5500_driver_init(&eth_handle));
-    ESP_ERROR_CHECK(create_eth_netif(eth_handle));
+    ESP_ERROR_CHECK(create_eth_netif(eth_handle, &eth_netif));
     /* Register callbacks before starting Ethernet so no event is missed. */
     ESP_ERROR_CHECK(esp_event_handler_register(
         ETH_EVENT,
@@ -312,7 +340,9 @@ void app_main(void)
         lost_ip_event_handler,
         NULL)
     );
-    /* Starting the driver begins link negotiation followed by DHCP. */
+    /* Static mode stops DHCP and sets IPv4/DNS before driver link startup. */
+    ESP_ERROR_CHECK(network_config_apply(eth_netif));
+    /* Starting the driver begins link negotiation and, in DHCP mode, leasing. */
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
     /* Independent serial heartbeat retained from the learning baseline. */
