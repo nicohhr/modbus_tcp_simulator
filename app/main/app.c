@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdio.h>
 #include "driver/gpio.h"
 #include "driver/spi_common.h"
 #include "driver/spi_master.h"
@@ -21,6 +22,7 @@
 #include "esp_mac.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "ota_server.h"
 
 // Wired ethernet controller chip GPIO
 #define W5500_MOSI_GPIO 11
@@ -172,6 +174,11 @@ void dhcp_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_
     ESP_LOGI(ETH_TAG, "IP: " IPSTR, IP2STR(&casted_event_data->ip_info.ip));
     ESP_LOGI(ETH_TAG, "Gateway: " IPSTR, IP2STR(&casted_event_data->ip_info.gw));
     ESP_LOGI(ETH_TAG, "Netmask: " IPSTR, IP2STR(&casted_event_data->ip_info.netmask));
+
+    esp_err_t err = ota_server_start();
+    if (err != ESP_OK) {
+        ESP_LOGE(ETH_TAG, "Could not start OTA server: %s", esp_err_to_name(err));
+    }
 }
 
 static esp_err_t create_eth_netif(esp_eth_handle_t out_handle){
@@ -249,9 +256,10 @@ void app_main(void)
     // Ethernet
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
-    // while (1) {
-    //     printf("Hello World\n");
-    //     vTaskDelay(pdMS_TO_TICKS(1000));
-    // }
+    while (1) {
+        printf("Hello World\n");
+        fflush(stdout);
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
 
 }
