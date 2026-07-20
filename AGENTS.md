@@ -46,6 +46,20 @@ idf.py menuconfig
 - DHCP is intentional for the first milestone. Static addressing belongs to a later milestone.
 - The first OTA endpoint is unauthenticated HTTP for an isolated learning network only. Do not describe it as production-safe.
 
+## Fleet firmware synchronization
+
+- All project boards must run the same firmware build and version.
+- If a firmware image is flashed or uploaded over OTA to one board, deploy that
+  exact image to every other project board before treating the firmware update
+  as complete.
+- Discover the complete board fleet before deployment and verify the reported
+  firmware version on every board afterward. If any board is unavailable or an
+  update fails, report the fleet update as incomplete rather than silently
+  leaving mixed firmware versions.
+- Preserve each board's persistent runtime configuration, including its Unit ID,
+  simulated variable profile, and other board-specific settings, while updating
+  the shared firmware image.
+
 ## Scope and verification
 
 The current source baseline is deliberately limited to printing `Hello World`
