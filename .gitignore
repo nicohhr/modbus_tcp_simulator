@@ -8,3 +8,5 @@ app/sdkconfig.old
 .DS_Store
 *.swp
 *.tmp
+__pycache__/
+*.py[cod]

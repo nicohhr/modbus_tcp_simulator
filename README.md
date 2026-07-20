@@ -1,8 +1,8 @@
 # ESP32-S3 Modbus TCP simulator learning project
 
-This repository is intentionally back at its smallest starting point. The
-current firmware prints `Hello World` once per second. Ethernet and OTA are not
-implemented yet; they are the next two manual learning exercises.
+The firmware prints `Hello World` once per second, obtains its address through
+W5500 Ethernet DHCP, accepts push-only application OTA updates on port 8080,
+and sends a simulated temperature to a configurable Modbus TCP receiver.
 
 ## Target board
 
@@ -34,6 +34,7 @@ idf.py build
 
 1. [Connect the W5500 using Ethernet and DHCP](docs/01_ETHERNET_DHCP.md)
 2. [Add application updates over Ethernet](docs/02_ETHERNET_OTA.md)
+3. [Send simulated temperature with Modbus TCP](docs/03_MODBUS_TEMPERATURE_UPLINK.md)
 
 Complete the first guide before starting the second. OTA depends on a reliable
 Ethernet connection.

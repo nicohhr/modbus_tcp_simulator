@@ -989,6 +989,19 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
+# Modbus TCP temperature uplink
+#
+# default:
+CONFIG_MODBUS_SCADA_IPV4="192.0.2.1"
+# default:
+CONFIG_MODBUS_SCADA_PORT=502
+# default:
+CONFIG_MODBUS_UNIT_ID=1
+# default:
+CONFIG_MODBUS_REGISTER_ADDRESS=0x0000
+# end of Modbus TCP temperature uplink
+
+#
 # Compiler options
 #
 # default:
