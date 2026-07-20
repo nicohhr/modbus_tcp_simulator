@@ -64,6 +64,27 @@ A successful exchange with this polling client proves the documented MBAP/PDU
 contract and network delivery; it does not prove interoperability with an
 unspecified production PLC or SCADA.
 
+## Hardware verification record
+
+On 2026-07-20 this implementation was built with ESP-IDF v6.0.2 using a
+separate hardware-test configuration for port `1502`. Version `0.3.0` was
+uploaded to the real board at DHCP address `192.168.30.77` with the existing
+`scripts/push_ota.sh`; `/health` then reported `ota_1` and version `0.3.0`.
+
+The Python client ran on the Arch Linux host, outside the devcontainer, from
+host address `192.168.25.23`. It completed 12 valid one-second reads with zero
+errors. Transaction IDs `1..12` and raw values `45..56` matched the firmware
+logs. `--reconnect-every 3` created four successive TCP sessions, all accepted
+by the board. Serial output continued to print `Hello World` once per second
+during OTA, reboot, DHCP, polling, and reconnects.
+
+A separate wire probe confirmed exception responses `0x01`, `0x02`, and `0x03`,
+successful parsing of fragmented and coalesced requests, and connection closure
+for a nonzero MBAP protocol ID. The reboot exercised fresh DHCP acquisition and
+listener startup. A physical cable-loss cycle was not induced during this run;
+the Ethernet disconnect/lost-IP paths are implemented to close all sockets and
+rebind only after DHCP becomes ready again.
+
 The existing OTA endpoint remains push-only, plain unauthenticated HTTP for an
 isolated learning network. It is not production-safe and must not be exposed to
 an untrusted network.
