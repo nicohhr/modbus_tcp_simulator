@@ -12,9 +12,10 @@
 
 #include "ota_server.h"
 
-#define OTA_RECEIVE_BUFFER_SIZE 2048
+#define OTA_RECEIVE_BUFFER_SIZE 1024
 #define OTA_MAX_CONSECUTIVE_TIMEOUTS 3
 #define OTA_RESTART_DELAY_MS 500
+#define OTA_SERVER_STACK_SIZE 8192
 
 static const char *TAG = "ota_server";
 static httpd_handle_t server = NULL;
@@ -146,6 +147,7 @@ esp_err_t ota_server_start(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = OTA_SERVER_PORT;
+    config.stack_size = OTA_SERVER_STACK_SIZE;
 
     esp_err_t err = httpd_start(&server, &config);
     if (err != ESP_OK) {
