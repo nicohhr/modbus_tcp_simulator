@@ -518,6 +518,10 @@ esp_err_t modbus_server_start(void)
 
 void modbus_server_reconfigure(void)
 {
+    portENTER_CRITICAL(&status_lock);
+    listener_is_active = false;
+    listener_port = 0;
+    portEXIT_CRITICAL(&status_lock);
     if (server_task_handle != NULL) {
         xTaskNotifyGive(server_task_handle);
     }

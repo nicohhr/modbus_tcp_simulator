@@ -188,6 +188,47 @@ cd /workspaces/modbus_tcp_simulator
 scripts/push_ota.sh 192.168.30.77
 ```
 
+## Automated verification
+
+Run the standard-library mock suite on the host. It covers CLI parsing, JSON
+and exit behavior, discovery, every command's HTTP interaction, MBAP identity
+and length checks, exceptions, all encoding/order combinations, and forced
+reconnect polling:
+
+```bash
+python3 -m unittest -v tests/test_modbus_tester_cli.py
+python3 -m py_compile scripts/modbus_tester_cli.py tests/*.py
+```
+
+After OTA, deliberately opt into the live suite. It snapshots and restores the
+board config/value even when a test fails:
+
+```bash
+python3 tests/live_modbus_tester.py \
+  --host 192.168.30.77 --cidr 192.168.30.0/24 --allow-write
+```
+
+The live suite covers `/health`, every v1 endpoint, malformed JSON, unknown
+routes, invalid types/ranges/unit IDs/ports/register widths, atomic rejection,
+scoped reset, status, listener rebind, real FC04 reads for uint16/int16/float32,
+separate client reconnects, and concurrent discovery.
+
+Use the two-phase workflow to prove NVS persistence across an actual reboot:
+
+```bash
+python3 tests/live_modbus_tester.py --host 192.168.30.77 --allow-write \
+  --persistence-prepare /tmp/modbus-tester-persistence.json
+# Reboot the board, using its reset button or an attached serial tool.
+python3 tests/live_modbus_tester.py --host 192.168.30.77 --allow-write \
+  --persistence-verify /tmp/modbus-tester-persistence.json
+```
+
+`--persistence-verify` checks config, explicit value, and FC04 after reboot and
+then restores the saved state. With the current devcontainer hardware mapping,
+serial output can be inspected on `/dev/ttyACM0`; confirm multiple consecutive
+`Hello World` lines at approximately one-second intervals. Do not corrupt NVS,
+OTA partitions, or deliberately interrupt power/network during routine tests.
+
 ## Guidance for another agent
 
 1. Discover and verify `device_type`/`api_version`; never identify a board only

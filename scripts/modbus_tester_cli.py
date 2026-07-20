@@ -487,6 +487,9 @@ def decode_registers(registers: Sequence[int], config: dict[str, Any]) -> tuple[
     if isinstance(raw_value, float) and not math.isfinite(raw_value):
         raise ProtocolError("Modbus float32 value is not finite")
     value = float(raw_value) * float(encoding["scale"]) + float(encoding["offset"])
+    # Integer registers and float32 carry less precision than a Python double;
+    # normalize harmless binary artifacts such as 10.600000000000001 in JSON.
+    value = float(format(value, ".12g"))
     if not math.isfinite(value):
         raise ProtocolError("decoded engineering value is not finite")
 
