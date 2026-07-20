@@ -1,6 +1,4 @@
 #include <stdint.h>
-#include <stdio.h>
-#include <string.h>
 #include "driver/gpio.h"
 #include "driver/spi_common.h"
 #include "driver/spi_master.h"
@@ -120,7 +118,7 @@ static esp_err_t w5500_driver_init(esp_eth_handle_t *out_handle) {
     err = esp_read_mac(mac_add, ESP_MAC_ETH);
 
     if (err != ESP_OK) {
-        // Free resources
+        // Resource cleanup after fail
         esp_eth_driver_uninstall(*out_handle);
         *out_handle = NULL;
         spi_bus_free(SPI2_HOST);
@@ -172,9 +170,11 @@ void dhcp_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_
 
     // Login values out
     ESP_LOGI(ETH_TAG, "IP: " IPSTR, IP2STR(&casted_event_data->ip_info.ip));
+    ESP_LOGI(ETH_TAG, "Gateway: " IPSTR, IP2STR(&casted_event_data->ip_info.gw));
+    ESP_LOGI(ETH_TAG, "Netmask: " IPSTR, IP2STR(&casted_event_data->ip_info.netmask));
 }
 
-static esp_err_t create_eth_netif(esp_eth_handle_t *out_handle){
+static esp_err_t create_eth_netif(esp_eth_handle_t out_handle){
 
     // Create eth interface config
     esp_netif_config_t netif_config = ESP_NETIF_DEFAULT_ETH();
@@ -187,7 +187,8 @@ static esp_err_t create_eth_netif(esp_eth_handle_t *out_handle){
 
     // Create glue handle
     esp_eth_netif_glue_handle_t glue_handle_eth_netif = esp_eth_new_netif_glue(out_handle);
-    if (netif == NULL) {
+    if (glue_handle_eth_netif == NULL) {
+        esp_netif_destroy(netif);
         return ESP_ERR_NO_MEM;
     }
 
