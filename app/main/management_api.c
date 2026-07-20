@@ -1,0 +1,556 @@
+#include "management_api.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cJSON.h"
+#include "esp_app_desc.h"
+#include "esp_heap_caps.h"
+#include "esp_mac.h"
+#include "esp_timer.h"
+#include "modbus_server.h"
+#include "tester_config.h"
+
+#define API_BODY_MAX 4096
+#define API_VERSION "v1"
+#define API_DEVICE_TYPE "modbus-tcp-tester"
+
+static esp_err_t send_json_text(httpd_req_t *req, const char *status,
+                                const char *json)
+{
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, json);
+}
+
+static esp_err_t send_json(httpd_req_t *req, const char *status, cJSON *root)
+{
+    char *serialized = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (serialized == NULL) {
+        return send_json_text(req, "500 Internal Server Error",
+                              "{\"error\":{\"code\":\"internal_error\",\"message\":\"could not serialize response\"}}\n");
+    }
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send(req, serialized, HTTPD_RESP_USE_STRLEN);
+    cJSON_free(serialized);
+    return err;
+}
+
+static esp_err_t send_error(httpd_req_t *req, const char *status,
+                            const char *code, const char *message)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON *error = cJSON_AddObjectToObject(root, "error");
+    cJSON_AddStringToObject(error, "code", code);
+    cJSON_AddStringToObject(error, "message", message);
+    return send_json(req, status, root);
+}
+
+static esp_err_t read_json_body(httpd_req_t *req, bool allow_empty,
+                                cJSON **root)
+{
+    *root = NULL;
+    if (req->content_len == 0) {
+        if (allow_empty) {
+            return ESP_OK;
+        }
+        send_error(req, "400 Bad Request", "malformed_json", "JSON request body is required");
+        return ESP_FAIL;
+    }
+    if (req->content_len > API_BODY_MAX) {
+        send_error(req, "413 Payload Too Large", "body_too_large",
+                   "JSON request body exceeds 4096 bytes");
+        return ESP_FAIL;
+    }
+
+    char *body = malloc(req->content_len + 1);
+    if (body == NULL) {
+        send_error(req, "500 Internal Server Error", "internal_error",
+                   "could not allocate request buffer");
+        return ESP_FAIL;
+    }
+    size_t received_total = 0;
+    while (received_total < req->content_len) {
+        int received = httpd_req_recv(req, body + received_total,
+                                      req->content_len - received_total);
+        if (received == HTTPD_SOCK_ERR_TIMEOUT) {
+            continue;
+        }
+        if (received <= 0) {
+            free(body);
+            send_error(req, "400 Bad Request", "incomplete_body",
+                       "request body ended before content length");
+            return ESP_FAIL;
+        }
+        received_total += (size_t)received;
+    }
+    body[received_total] = '\0';
+
+    const char *parse_end = NULL;
+    *root = cJSON_ParseWithOpts(body, &parse_end, true);
+    bool complete = *root != NULL && parse_end == body + received_total;
+    free(body);
+    if (!complete || !cJSON_IsObject(*root)) {
+        cJSON_Delete(*root);
+        *root = NULL;
+        send_error(req, "400 Bad Request", "malformed_json",
+                   "body must be one valid JSON object");
+        return ESP_FAIL;
+    }
+    return ESP_OK;
+}
+
+static bool exact_fields(const cJSON *object, const char *const *names,
+                         size_t name_count, const char *context,
+                         char *error, size_t error_size)
+{
+    size_t seen_count = 0;
+    for (const cJSON *item = object->child; item != NULL; item = item->next) {
+        bool known = false;
+        for (size_t index = 0; index < name_count; index++) {
+            if (strcmp(item->string, names[index]) == 0) {
+                known = true;
+                for (const cJSON *previous = object->child;
+                     previous != item; previous = previous->next) {
+                    if (strcmp(previous->string, item->string) == 0) {
+                        snprintf(error, error_size, "%s.%s is duplicated",
+                                 context, item->string);
+                        return false;
+                    }
+                }
+                break;
+            }
+        }
+        if (!known) {
+            snprintf(error, error_size, "%s contains unknown field %s",
+                     context, item->string);
+            return false;
+        }
+        seen_count++;
+    }
+    if (seen_count != name_count) {
+        snprintf(error, error_size, "%s must contain every documented field", context);
+        return false;
+    }
+    return true;
+}
+
+static cJSON *config_json(const tester_config_t *config)
+{
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "schema_version", config->schema_version);
+
+    cJSON *modbus = cJSON_AddObjectToObject(root, "modbus");
+    cJSON_AddNumberToObject(modbus, "port", config->modbus_port);
+    cJSON_AddNumberToObject(modbus, "unit_id", config->unit_id);
+    cJSON_AddStringToObject(modbus, "table", "input_registers");
+    cJSON_AddNumberToObject(modbus, "function_code", config->function_code);
+    cJSON_AddNumberToObject(modbus, "register_address", config->register_address);
+    cJSON_AddNumberToObject(modbus, "register_count", config->register_count);
+
+    cJSON *measurement = cJSON_AddObjectToObject(root, "measurement");
+    cJSON_AddStringToObject(measurement, "engineering_unit", config->engineering_unit);
+    cJSON_AddStringToObject(measurement, "custom_unit_label", config->custom_unit_label);
+    cJSON_AddNumberToObject(measurement, "minimum", config->minimum);
+    cJSON_AddNumberToObject(measurement, "maximum", config->maximum);
+    cJSON *encoding = cJSON_AddObjectToObject(measurement, "encoding");
+    cJSON_AddStringToObject(encoding, "type", tester_encoding_name(config->encoding));
+    cJSON_AddNumberToObject(encoding, "scale", config->scale);
+    cJSON_AddNumberToObject(encoding, "offset", config->offset);
+    cJSON_AddStringToObject(encoding, "byte_order",
+                            tester_byte_order_name(config->byte_order));
+    cJSON_AddStringToObject(encoding, "word_order",
+                            tester_word_order_name(config->word_order));
+
+    cJSON *generator = cJSON_AddObjectToObject(root, "generator");
+    cJSON_AddStringToObject(generator, "mode",
+                            tester_generator_mode_name(config->generator_mode));
+    cJSON_AddNumberToObject(generator, "step", config->step);
+    cJSON_AddNumberToObject(generator, "period_ms", config->period_ms);
+    return root;
+}
+
+static bool number_field(const cJSON *object, const char *name, double *value,
+                         char *error, size_t error_size)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    if (!cJSON_IsNumber(item) || !isfinite(item->valuedouble)) {
+        snprintf(error, error_size, "%s must be a finite number", name);
+        return false;
+    }
+    *value = item->valuedouble;
+    return true;
+}
+
+static bool integer_field(const cJSON *object, const char *name,
+                          unsigned int minimum, unsigned int maximum,
+                          unsigned int *value, char *error, size_t error_size)
+{
+    double number;
+    if (!number_field(object, name, &number, error, error_size)) {
+        return false;
+    }
+    if (floor(number) != number || number < minimum || number > maximum) {
+        snprintf(error, error_size, "%s must be an integer between %u and %u",
+                 name, minimum, maximum);
+        return false;
+    }
+    *value = (unsigned int)number;
+    return true;
+}
+
+static bool string_field(const cJSON *object, const char *name,
+                         char *destination, size_t destination_size,
+                         char *error, size_t error_size)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    if (!cJSON_IsString(item) || item->valuestring == NULL ||
+        strlen(item->valuestring) >= destination_size) {
+        snprintf(error, error_size, "%s must be a string shorter than %u bytes",
+                 name, (unsigned int)destination_size);
+        return false;
+    }
+    snprintf(destination, destination_size, "%s", item->valuestring);
+    return true;
+}
+
+static bool exact_string(const cJSON *object, const char *name,
+                         const char *expected, char *error, size_t error_size)
+{
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    if (!cJSON_IsString(item) || strcmp(item->valuestring, expected) != 0) {
+        snprintf(error, error_size, "%s must be \"%s\"", name, expected);
+        return false;
+    }
+    return true;
+}
+
+static bool parse_encoding_name(const char *name, tester_encoding_t *encoding)
+{
+    if (strcmp(name, "uint16") == 0) {
+        *encoding = TESTER_ENCODING_UINT16;
+    } else if (strcmp(name, "int16") == 0) {
+        *encoding = TESTER_ENCODING_INT16;
+    } else if (strcmp(name, "float32") == 0) {
+        *encoding = TESTER_ENCODING_FLOAT32;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+static bool parse_config(const cJSON *root, tester_config_t *config,
+                         char *error, size_t error_size)
+{
+    static const char *const root_fields[] = {
+        "schema_version", "modbus", "measurement", "generator",
+    };
+    static const char *const modbus_fields[] = {
+        "port", "unit_id", "table", "function_code", "register_address", "register_count",
+    };
+    static const char *const measurement_fields[] = {
+        "engineering_unit", "custom_unit_label", "minimum", "maximum", "encoding",
+    };
+    static const char *const encoding_fields[] = {
+        "type", "scale", "offset", "byte_order", "word_order",
+    };
+    static const char *const generator_fields[] = {"mode", "step", "period_ms"};
+
+    if (!exact_fields(root, root_fields, sizeof(root_fields) / sizeof(root_fields[0]),
+                      "config", error, error_size)) {
+        return false;
+    }
+    memset(config, 0, sizeof(*config));
+    unsigned int integer;
+    if (!integer_field(root, "schema_version", 1, 1, &integer, error, error_size)) {
+        return false;
+    }
+    config->schema_version = integer;
+
+    const cJSON *modbus = cJSON_GetObjectItemCaseSensitive(root, "modbus");
+    const cJSON *measurement = cJSON_GetObjectItemCaseSensitive(root, "measurement");
+    const cJSON *generator = cJSON_GetObjectItemCaseSensitive(root, "generator");
+    if (!cJSON_IsObject(modbus) || !cJSON_IsObject(measurement) ||
+        !cJSON_IsObject(generator)) {
+        snprintf(error, error_size, "modbus, measurement, and generator objects are required");
+        return false;
+    }
+    if (!exact_fields(modbus, modbus_fields,
+                      sizeof(modbus_fields) / sizeof(modbus_fields[0]),
+                      "modbus", error, error_size) ||
+        !exact_fields(measurement, measurement_fields,
+                      sizeof(measurement_fields) / sizeof(measurement_fields[0]),
+                      "measurement", error, error_size) ||
+        !exact_fields(generator, generator_fields,
+                      sizeof(generator_fields) / sizeof(generator_fields[0]),
+                      "generator", error, error_size)) {
+        return false;
+    }
+    if (!integer_field(modbus, "port", 1, 65535, &integer, error, error_size)) return false;
+    config->modbus_port = (uint16_t)integer;
+    if (!integer_field(modbus, "unit_id", 1, 247, &integer, error, error_size)) return false;
+    config->unit_id = (uint8_t)integer;
+    if (!exact_string(modbus, "table", "input_registers", error, error_size)) return false;
+    if (!integer_field(modbus, "function_code", 4, 4, &integer, error, error_size)) return false;
+    config->function_code = (uint8_t)integer;
+    if (!integer_field(modbus, "register_address", 0, 65535, &integer, error, error_size)) return false;
+    config->register_address = (uint16_t)integer;
+    if (!integer_field(modbus, "register_count", 1, 2, &integer, error, error_size)) return false;
+    config->register_count = (uint16_t)integer;
+
+    if (!string_field(measurement, "engineering_unit", config->engineering_unit,
+                      sizeof(config->engineering_unit), error, error_size) ||
+        !string_field(measurement, "custom_unit_label", config->custom_unit_label,
+                      sizeof(config->custom_unit_label), error, error_size) ||
+        !number_field(measurement, "minimum", &config->minimum, error, error_size) ||
+        !number_field(measurement, "maximum", &config->maximum, error, error_size)) {
+        return false;
+    }
+    const cJSON *encoding = cJSON_GetObjectItemCaseSensitive(measurement, "encoding");
+    if (!cJSON_IsObject(encoding)) {
+        snprintf(error, error_size, "measurement.encoding object is required");
+        return false;
+    }
+    if (!exact_fields(encoding, encoding_fields,
+                      sizeof(encoding_fields) / sizeof(encoding_fields[0]),
+                      "measurement.encoding", error, error_size)) {
+        return false;
+    }
+    char name[24];
+    if (!string_field(encoding, "type", name, sizeof(name), error, error_size) ||
+        !parse_encoding_name(name, &config->encoding)) {
+        snprintf(error, error_size, "encoding type must be uint16, int16, or float32");
+        return false;
+    }
+    if (!number_field(encoding, "scale", &config->scale, error, error_size) ||
+        !number_field(encoding, "offset", &config->offset, error, error_size) ||
+        !string_field(encoding, "byte_order", name, sizeof(name), error, error_size)) {
+        return false;
+    }
+    if (strcmp(name, "big") == 0) config->byte_order = TESTER_BYTE_ORDER_BIG;
+    else if (strcmp(name, "little") == 0) config->byte_order = TESTER_BYTE_ORDER_LITTLE;
+    else {
+        snprintf(error, error_size, "byte_order must be big or little");
+        return false;
+    }
+    if (!string_field(encoding, "word_order", name, sizeof(name), error, error_size)) return false;
+    if (strcmp(name, "high_first") == 0) config->word_order = TESTER_WORD_ORDER_HIGH_FIRST;
+    else if (strcmp(name, "low_first") == 0) config->word_order = TESTER_WORD_ORDER_LOW_FIRST;
+    else {
+        snprintf(error, error_size, "word_order must be high_first or low_first");
+        return false;
+    }
+
+    if (!string_field(generator, "mode", name, sizeof(name), error, error_size)) return false;
+    if (strcmp(name, "ramp") == 0) config->generator_mode = TESTER_GENERATOR_RAMP;
+    else if (strcmp(name, "constant") == 0) config->generator_mode = TESTER_GENERATOR_CONSTANT;
+    else if (strcmp(name, "manual") == 0) config->generator_mode = TESTER_GENERATOR_MANUAL;
+    else {
+        snprintf(error, error_size, "generator mode must be ramp, constant, or manual");
+        return false;
+    }
+    if (!number_field(generator, "step", &config->step, error, error_size) ||
+        !integer_field(generator, "period_ms", 100, 3600000,
+                       &integer, error, error_size)) {
+        return false;
+    }
+    config->period_ms = integer;
+    return tester_config_validate(config, error, error_size);
+}
+
+static cJSON *value_json(void)
+{
+    tester_config_t config;
+    double value;
+    tester_state_get(&config, &value, NULL);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "value", value);
+    cJSON_AddStringToObject(root, "engineering_unit", config.engineering_unit);
+    cJSON_AddStringToObject(root, "custom_unit_label", config.custom_unit_label);
+    cJSON_AddStringToObject(root, "mode", tester_generator_mode_name(config.generator_mode));
+    return root;
+}
+
+static esp_err_t info_handler(httpd_req_t *req)
+{
+    const esp_app_desc_t *description = esp_app_get_description();
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_ETH);
+    char board_id[18];
+    snprintf(board_id, sizeof(board_id), "%02x:%02x:%02x:%02x:%02x:%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "device_type", API_DEVICE_TYPE);
+    cJSON_AddStringToObject(root, "api_version", API_VERSION);
+    cJSON_AddStringToObject(root, "firmware_version", description->version);
+    cJSON_AddStringToObject(root, "board_id", board_id);
+    cJSON_AddStringToObject(root, "management_security", "unauthenticated_plaintext");
+    cJSON *capabilities = cJSON_AddObjectToObject(root, "capabilities");
+    cJSON_AddBoolToObject(capabilities, "fc04_input_registers", true);
+    cJSON_AddBoolToObject(capabilities, "persistent_config", true);
+    cJSON *encodings = cJSON_AddArrayToObject(capabilities, "encodings");
+    cJSON_AddItemToArray(encodings, cJSON_CreateString("uint16"));
+    cJSON_AddItemToArray(encodings, cJSON_CreateString("int16"));
+    cJSON_AddItemToArray(encodings, cJSON_CreateString("float32"));
+    return send_json(req, "200 OK", root);
+}
+
+static esp_err_t config_get_handler(httpd_req_t *req)
+{
+    tester_config_t config;
+    tester_config_get(&config, NULL);
+    return send_json(req, "200 OK", config_json(&config));
+}
+
+static esp_err_t config_put_handler(httpd_req_t *req)
+{
+    cJSON *root;
+    if (read_json_body(req, false, &root) != ESP_OK) return ESP_OK;
+    tester_config_t config;
+    char validation_error[192];
+    bool valid = parse_config(root, &config, validation_error, sizeof(validation_error));
+    cJSON_Delete(root);
+    if (!valid) {
+        return send_error(req, "422 Unprocessable Content", "invalid_config", validation_error);
+    }
+    esp_err_t err = tester_config_apply(&config);
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "persistence_failed",
+                          "configuration could not be saved to NVS");
+    }
+    modbus_server_reconfigure();
+    return send_json(req, "200 OK", config_json(&config));
+}
+
+static esp_err_t value_get_handler(httpd_req_t *req)
+{
+    return send_json(req, "200 OK", value_json());
+}
+
+static esp_err_t value_put_handler(httpd_req_t *req)
+{
+    cJSON *root;
+    if (read_json_body(req, false, &root) != ESP_OK) return ESP_OK;
+    double value;
+    char validation_error[160];
+    static const char *const value_fields[] = {"value"};
+    bool valid = exact_fields(root, value_fields, 1, "value request",
+                              validation_error, sizeof(validation_error)) &&
+                 number_field(root, "value", &value, validation_error,
+                              sizeof(validation_error));
+    cJSON_Delete(root);
+    if (!valid) {
+        return send_error(req, "422 Unprocessable Content", "invalid_value", validation_error);
+    }
+    esp_err_t err = tester_value_set(value, true, validation_error,
+                                     sizeof(validation_error));
+    if (err == ESP_ERR_INVALID_ARG || err == ESP_ERR_INVALID_STATE) {
+        return send_error(req, "422 Unprocessable Content", "invalid_value", validation_error);
+    }
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "persistence_failed",
+                          "value could not be saved to NVS");
+    }
+    return send_json(req, "200 OK", value_json());
+}
+
+static esp_err_t reset_handler(httpd_req_t *req)
+{
+    cJSON *root;
+    if (read_json_body(req, true, &root) != ESP_OK) return ESP_OK;
+    tester_reset_scope_t scope = TESTER_RESET_ALL;
+    const char *scope_name = "all";
+    if (root != NULL) {
+        static const char *const reset_fields[] = {"scope"};
+        char validation_error[96];
+        if (!exact_fields(root, reset_fields, 1, "reset request",
+                          validation_error, sizeof(validation_error))) {
+            cJSON_Delete(root);
+            return send_error(req, "422 Unprocessable Content", "invalid_reset",
+                              validation_error);
+        }
+        const cJSON *item = cJSON_GetObjectItemCaseSensitive(root, "scope");
+        if (!cJSON_IsString(item)) {
+            cJSON_Delete(root);
+            return send_error(req, "422 Unprocessable Content", "invalid_reset",
+                              "scope must be config, value, or all");
+        }
+        if (strcmp(item->valuestring, "config") == 0) {
+            scope = TESTER_RESET_CONFIG;
+            scope_name = "config";
+        } else if (strcmp(item->valuestring, "value") == 0) {
+            scope = TESTER_RESET_VALUE;
+            scope_name = "value";
+        } else if (strcmp(item->valuestring, "all") == 0) {
+            scope = TESTER_RESET_ALL;
+            scope_name = "all";
+        } else {
+            cJSON_Delete(root);
+            return send_error(req, "422 Unprocessable Content", "invalid_reset",
+                              "scope must be config, value, or all");
+        }
+        cJSON_Delete(root);
+    }
+    esp_err_t err = tester_config_reset(scope);
+    if (err != ESP_OK) {
+        return send_error(req, "500 Internal Server Error", "persistence_failed",
+                          "reset state could not be saved to NVS");
+    }
+    if (scope != TESTER_RESET_VALUE) modbus_server_reconfigure();
+    cJSON *response = cJSON_CreateObject();
+    cJSON_AddStringToObject(response, "status", "reset");
+    cJSON_AddStringToObject(response, "scope", scope_name);
+    return send_json(req, "200 OK", response);
+}
+
+static esp_err_t status_handler(httpd_req_t *req)
+{
+    tester_config_t config;
+    uint32_t revision;
+    tester_config_get(&config, &revision);
+    modbus_server_status_t modbus_status;
+    modbus_server_get_status(&modbus_status);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "status", "ok");
+    cJSON_AddNumberToObject(root, "uptime_ms", (double)(esp_timer_get_time() / 1000));
+    cJSON_AddNumberToObject(root, "free_heap_bytes", esp_get_free_heap_size());
+    cJSON_AddNumberToObject(root, "config_revision", revision);
+    cJSON_AddBoolToObject(root, "network_ready", modbus_status.network_ready);
+    cJSON *modbus = cJSON_AddObjectToObject(root, "modbus");
+    cJSON_AddBoolToObject(modbus, "listening", modbus_status.listening);
+    cJSON_AddNumberToObject(modbus, "port", config.modbus_port);
+    cJSON_AddNumberToObject(modbus, "active_clients", modbus_status.active_clients);
+    return send_json(req, "200 OK", root);
+}
+
+static esp_err_t not_found_handler(httpd_req_t *req, httpd_err_code_t error)
+{
+    (void)error;
+    return send_error(req, "404 Not Found", "not_found", "unknown management route");
+}
+
+esp_err_t management_api_register(httpd_handle_t server)
+{
+    static const httpd_uri_t routes[] = {
+        {.uri = "/api/v1/info", .method = HTTP_GET, .handler = info_handler},
+        {.uri = "/api/v1/config", .method = HTTP_GET, .handler = config_get_handler},
+        {.uri = "/api/v1/config", .method = HTTP_PUT, .handler = config_put_handler},
+        {.uri = "/api/v1/value", .method = HTTP_GET, .handler = value_get_handler},
+        {.uri = "/api/v1/value", .method = HTTP_PUT, .handler = value_put_handler},
+        {.uri = "/api/v1/reset", .method = HTTP_POST, .handler = reset_handler},
+        {.uri = "/api/v1/status", .method = HTTP_GET, .handler = status_handler},
+    };
+    for (size_t index = 0; index < sizeof(routes) / sizeof(routes[0]); index++) {
+        esp_err_t err = httpd_register_uri_handler(server, &routes[index]);
+        if (err != ESP_OK) return err;
+    }
+    return httpd_register_err_handler(server, HTTPD_404_NOT_FOUND,
+                                      not_found_handler);
+}

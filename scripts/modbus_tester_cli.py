@@ -1,0 +1,936 @@
+#!/usr/bin/env python3
+"""Manage and poll an ESP32 Modbus TCP tester using only the Python standard library.
+
+Exit codes: 0 success, 2 command-line usage, 3 network failure, 4 HTTP API
+failure, 5 protocol/response failure, 6 local validation failure, 130 interrupt.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import datetime as dt
+import ipaddress
+import json
+import math
+import socket
+import struct
+import sys
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, NoReturn, Sequence
+
+
+EXIT_OK = 0
+EXIT_USAGE = 2
+EXIT_NETWORK = 3
+EXIT_API = 4
+EXIT_PROTOCOL = 5
+EXIT_VALIDATION = 6
+EXIT_INTERRUPT = 130
+
+DEVICE_TYPE = "modbus-tcp-tester"
+API_VERSION = "v1"
+MAX_HTTP_BODY = 1024 * 1024
+
+
+class CliError(Exception):
+    """A predictable command failure with a stable process exit code."""
+
+    def __init__(self, message: str, exit_code: int, code: str) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+        self.code = code
+
+
+class UsageError(CliError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, EXIT_USAGE, "usage_error")
+
+
+class ValidationError(CliError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, EXIT_VALIDATION, "validation_error")
+
+
+class NetworkError(CliError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, EXIT_NETWORK, "network_error")
+
+
+class ProtocolError(CliError):
+    def __init__(self, message: str) -> None:
+        super().__init__(message, EXIT_PROTOCOL, "protocol_error")
+
+
+class ApiError(CliError):
+    def __init__(self, message: str, status: int, response: Any = None) -> None:
+        super().__init__(message, EXIT_API, "api_error")
+        self.status = status
+        self.response = response
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        raise UsageError(message)
+
+
+def timestamp() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace(
+        "+00:00", "Z"
+    )
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _finite_number(value: Any, name: str) -> float:
+    if not _is_number(value) or not math.isfinite(float(value)):
+        raise ValidationError(f"{name} must be a finite number")
+    return float(value)
+
+
+def _integer(value: Any, name: str, minimum: int, maximum: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValidationError(f"{name} must be an integer")
+    if not minimum <= value <= maximum:
+        raise ValidationError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
+def _nearly_integral(value: float) -> bool:
+    return abs(value - round(value)) <= 1e-7 * max(1.0, abs(value))
+
+
+def _object_member(parent: dict[str, Any], key: str, path: str) -> dict[str, Any]:
+    value = parent.get(key)
+    if not isinstance(value, dict):
+        raise ValidationError(f"{path}.{key} must be an object")
+    return value
+
+
+def _require_exact_fields(
+    value: dict[str, Any], expected: set[str], path: str
+) -> None:
+    actual = set(value)
+    missing = sorted(expected - actual)
+    extra = sorted(actual - expected)
+    if missing or extra:
+        parts = []
+        if missing:
+            parts.append(f"missing {', '.join(missing)}")
+        if extra:
+            parts.append(f"unknown {', '.join(extra)}")
+        raise ValidationError(f"{path} fields are invalid: {'; '.join(parts)}")
+
+
+def validate_config(config: Any) -> dict[str, Any]:
+    """Validate the v1 configuration and return it with derived width normalized."""
+    if not isinstance(config, dict):
+        raise ValidationError("configuration must be a JSON object")
+
+    _require_exact_fields(
+        config, {"schema_version", "modbus", "measurement", "generator"}, "config"
+    )
+
+    version = config.get("schema_version")
+    if version != 1 or isinstance(version, bool):
+        raise ValidationError("schema_version must be 1")
+
+    modbus = _object_member(config, "modbus", "config")
+    measurement = _object_member(config, "measurement", "config")
+    encoding = _object_member(measurement, "encoding", "config.measurement")
+    generator = _object_member(config, "generator", "config")
+    _require_exact_fields(
+        modbus,
+        {
+            "port",
+            "unit_id",
+            "table",
+            "function_code",
+            "register_address",
+            "register_count",
+        },
+        "config.modbus",
+    )
+    _require_exact_fields(
+        measurement,
+        {"engineering_unit", "custom_unit_label", "minimum", "maximum", "encoding"},
+        "config.measurement",
+    )
+    _require_exact_fields(
+        encoding, {"type", "scale", "offset", "byte_order", "word_order"},
+        "config.measurement.encoding",
+    )
+    _require_exact_fields(generator, {"mode", "step", "period_ms"}, "config.generator")
+
+    port = _integer(modbus.get("port"), "modbus.port", 1, 65535)
+    if port == 8080:
+        raise ValidationError("modbus.port 8080 conflicts with HTTP management and OTA")
+    _integer(modbus.get("unit_id"), "modbus.unit_id", 1, 247)
+    address = _integer(
+        modbus.get("register_address"), "modbus.register_address", 0, 65535
+    )
+    if modbus.get("table") != "input_registers":
+        raise ValidationError("modbus.table must be 'input_registers'")
+    if modbus.get("function_code") != 4 or isinstance(
+        modbus.get("function_code"), bool
+    ):
+        raise ValidationError("modbus.function_code must be 4")
+
+    encoding_type = encoding.get("type")
+    if encoding_type not in ("uint16", "int16", "float32"):
+        raise ValidationError("measurement.encoding.type must be uint16, int16, or float32")
+    expected_count = 2 if encoding_type == "float32" else 1
+    register_count = _integer(
+        modbus.get("register_count"), "modbus.register_count", 1, 2
+    )
+    if register_count != expected_count:
+        raise ValidationError(
+            f"modbus.register_count must be {expected_count} for {encoding_type}"
+        )
+    if address + register_count > 65536:
+        raise ValidationError("configured register span exceeds address 65535")
+
+    unit = measurement.get("engineering_unit")
+    allowed_units = ("degC", "degF", "percent", "bar", "psi", "volt", "ampere", "custom")
+    if unit not in allowed_units:
+        raise ValidationError(
+            "measurement.engineering_unit must be degC, degF, percent, bar, psi, "
+            "volt, ampere, or custom"
+        )
+    label = measurement.get("custom_unit_label")
+    if not isinstance(label, str) or len(label.encode("utf-8")) > 31:
+        raise ValidationError("measurement.custom_unit_label must be 0..31 UTF-8 bytes")
+    if unit == "custom" and not label:
+        raise ValidationError(
+            "measurement.custom_unit_label is required when engineering_unit is custom"
+        )
+    if unit != "custom" and label:
+        raise ValidationError(
+            "measurement.custom_unit_label must be empty for a standard engineering unit"
+        )
+    if label and any(
+        not (character.isascii() and (character.isalnum() or character in " _%./-"))
+        for character in label
+    ):
+        raise ValidationError(
+            "measurement.custom_unit_label contains an unsupported character"
+        )
+
+    minimum = _finite_number(measurement.get("minimum"), "measurement.minimum")
+    maximum = _finite_number(measurement.get("maximum"), "measurement.maximum")
+    if minimum >= maximum:
+        raise ValidationError("measurement.minimum must be less than measurement.maximum")
+
+    scale = _finite_number(encoding.get("scale"), "measurement.encoding.scale")
+    offset = _finite_number(encoding.get("offset"), "measurement.encoding.offset")
+    if scale <= 0:
+        raise ValidationError("measurement.encoding.scale must be greater than zero")
+    if encoding.get("byte_order") not in ("big", "little"):
+        raise ValidationError("measurement.encoding.byte_order must be big or little")
+    if encoding.get("word_order") not in ("high_first", "low_first"):
+        raise ValidationError(
+            "measurement.encoding.word_order must be high_first or low_first"
+        )
+    if encoding_type != "float32" and encoding.get("word_order") != "high_first":
+        raise ValidationError("16-bit encodings require word_order high_first")
+
+    raw_limits = {
+        "uint16": (0.0, 65535.0),
+        "int16": (-32768.0, 32767.0),
+    }
+    if encoding_type in raw_limits:
+        raw_values = ((minimum - offset) / scale, (maximum - offset) / scale)
+        raw_min, raw_max = raw_limits[encoding_type]
+        if min(raw_values) < raw_min or max(raw_values) > raw_max:
+            raise ValidationError(
+                "measurement range is not representable by the configured encoding, "
+                "scale, and offset"
+            )
+        if any(not _nearly_integral(raw) for raw in raw_values):
+            raise ValidationError(
+                "measurement range endpoints must be exactly representable by the "
+                "configured integer scale and offset"
+            )
+    else:
+        for endpoint in (minimum, maximum):
+            raw = (endpoint - offset) / scale
+            try:
+                struct.pack(">f", raw)
+            except (OverflowError, struct.error) as error:
+                raise ValidationError(
+                    "measurement range is not representable as float32"
+                ) from error
+
+    mode = generator.get("mode")
+    if mode not in ("ramp", "constant", "manual"):
+        raise ValidationError("generator.mode must be ramp, constant, or manual")
+    step = _finite_number(generator.get("step"), "generator.step")
+    if step <= 0 or step > maximum - minimum:
+        raise ValidationError(
+            "generator.step must be positive and no larger than the measurement range"
+        )
+    if encoding_type in ("uint16", "int16") and not _nearly_integral(step / scale):
+        raise ValidationError(
+            "generator.step must be exactly representable by the integer encoding scale"
+        )
+    _integer(generator.get("period_ms"), "generator.period_ms", 100, 3_600_000)
+
+    # Keep this assignment explicit: configure is a full replacement, and width is
+    # a property of the selected encoding rather than free user input.
+    normalized = copy.deepcopy(config)
+    normalized["modbus"]["port"] = port
+    normalized["modbus"]["register_count"] = expected_count
+    return normalized
+
+
+def validate_value(value: Any, config: dict[str, Any] | None = None) -> float | int:
+    numeric = _finite_number(value, "value")
+    if config is not None:
+        minimum = float(config["measurement"]["minimum"])
+        maximum = float(config["measurement"]["maximum"])
+        if not minimum <= numeric <= maximum:
+            raise ValidationError(f"value must be between {minimum:g} and {maximum:g}")
+        encoding = config["measurement"]["encoding"]
+        if encoding["type"] in ("uint16", "int16"):
+            raw = (numeric - float(encoding["offset"])) / float(encoding["scale"])
+            quantized = (
+                round(raw) * float(encoding["scale"]) + float(encoding["offset"])
+            )
+            tolerance = max(1e-9, float(encoding["scale"]) * 1e-6)
+            if abs(quantized - numeric) > tolerance:
+                raise ValidationError(
+                    "value is not representable with the configured integer scale and offset"
+                )
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return numeric
+
+
+def _host_for_url(host: str) -> str:
+    candidate = host.strip()
+    if not candidate or "/" in candidate or candidate.startswith(("http://", "https://")):
+        raise ValidationError("host must be a hostname or IP address without a URL scheme")
+    if any(character.isspace() or character in "?#@" for character in candidate):
+        raise ValidationError("host contains an invalid character")
+    if candidate.startswith("["):
+        if not candidate.endswith("]"):
+            raise ValidationError("bracketed IPv6 host is missing a closing bracket")
+        address = candidate[1:-1]
+        try:
+            if ipaddress.ip_address(address).version != 6:
+                raise ValueError
+        except ValueError as error:
+            raise ValidationError("brackets are only valid around an IPv6 address") from error
+        return candidate
+    if ":" in candidate:
+        try:
+            if ipaddress.ip_address(candidate).version != 6:
+                raise ValueError
+        except ValueError as error:
+            raise ValidationError("host contains an invalid IPv6 address or embedded port") from error
+        return f"[{candidate}]"
+    if "[" in candidate or "]" in candidate:
+        raise ValidationError("host contains an invalid bracket")
+    return candidate
+
+
+def api_request(
+    host: str,
+    http_port: int,
+    path: str,
+    timeout: float,
+    method: str = "GET",
+    body: Any = None,
+) -> Any:
+    if not path.startswith("/api/v1/"):
+        raise ValidationError("management API path must start with /api/v1/")
+    host_part = _host_for_url(host)
+    url = f"http://{host_part}:{http_port}{path}"
+    data = None
+    headers = {"Accept": "application/json", "User-Agent": "modbus-tester-cli/1"}
+    if body is not None:
+        data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read(MAX_HTTP_BODY + 1)
+            if len(raw) > MAX_HTTP_BODY:
+                raise ProtocolError("HTTP response exceeds 1 MiB")
+            status = response.status
+    except urllib.error.HTTPError as error:
+        raw = error.read(MAX_HTTP_BODY + 1)
+        parsed: Any = None
+        try:
+            parsed = json.loads(raw.decode("utf-8")) if raw else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            parsed = None
+        message = f"HTTP {error.code} from {path}"
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+            api_message = parsed["error"].get("message")
+            if isinstance(api_message, str) and api_message:
+                message = f"{message}: {api_message}"
+        raise ApiError(message, error.code, parsed) from error
+    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as error:
+        reason = getattr(error, "reason", error)
+        raise NetworkError(f"cannot reach {host}:{http_port}: {reason}") from error
+
+    if not 200 <= status < 300:
+        raise ApiError(f"unexpected HTTP status {status} from {path}", status)
+    if not raw:
+        return None
+    try:
+        result = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ProtocolError(f"{path} returned malformed JSON") from error
+    if not isinstance(result, dict):
+        raise ProtocolError(f"{path} must return a JSON object")
+    return result
+
+
+def validate_info(info: Any) -> dict[str, Any]:
+    if not isinstance(info, dict):
+        raise ProtocolError("info response must be a JSON object")
+    if info.get("device_type") != DEVICE_TYPE or info.get("api_version") != API_VERSION:
+        raise ProtocolError(
+            f"endpoint is not a {DEVICE_TYPE} implementing API {API_VERSION}"
+        )
+    return info
+
+
+def receive_exact(connection: socket.socket, length: int) -> bytes:
+    data = bytearray()
+    while len(data) < length:
+        chunk = connection.recv(length - len(data))
+        if not chunk:
+            raise ProtocolError("Modbus connection closed during response")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def build_fc04_request(
+    transaction_id: int, unit_id: int, register_address: int, register_count: int
+) -> bytes:
+    return struct.pack(
+        ">HHHBBHH",
+        transaction_id,
+        0,
+        6,
+        unit_id,
+        0x04,
+        register_address,
+        register_count,
+    )
+
+
+def receive_fc04_response(
+    connection: socket.socket,
+    expected_transaction_id: int,
+    expected_unit_id: int,
+    expected_register_count: int,
+) -> list[int]:
+    mbap = receive_exact(connection, 7)
+    transaction_id, protocol_id, length, unit_id = struct.unpack(">HHHB", mbap)
+    expected_byte_count = expected_register_count * 2
+    expected_length = expected_byte_count + 3
+    if not 2 <= length <= 254:
+        raise ProtocolError(f"invalid MBAP length {length}")
+    pdu = receive_exact(connection, length - 1)
+
+    if transaction_id != expected_transaction_id:
+        raise ProtocolError(
+            f"transaction {transaction_id}, expected {expected_transaction_id}"
+        )
+    if protocol_id != 0:
+        raise ProtocolError(f"protocol id {protocol_id}, expected 0")
+    if unit_id != expected_unit_id:
+        raise ProtocolError(f"unit id {unit_id}, expected {expected_unit_id}")
+    if len(pdu) == 2 and pdu[0] == 0x84:
+        raise ProtocolError(f"Modbus exception 0x{pdu[1]:02x}")
+    if length != expected_length or len(pdu) != expected_length - 1:
+        raise ProtocolError(
+            f"FC04 response length {length}, expected {expected_length}"
+        )
+    if pdu[0] != 0x04:
+        raise ProtocolError(f"function 0x{pdu[0]:02x}, expected 0x04")
+    if pdu[1] != expected_byte_count:
+        raise ProtocolError(
+            f"byte count {pdu[1]}, expected {expected_byte_count}"
+        )
+    return list(struct.unpack(f">{expected_register_count}H", pdu[2:]))
+
+
+def decode_registers(registers: Sequence[int], config: dict[str, Any]) -> tuple[Any, float]:
+    encoding = config["measurement"]["encoding"]
+    encoding_type = encoding["type"]
+    expected_count = 2 if encoding_type == "float32" else 1
+    if len(registers) != expected_count:
+        raise ProtocolError(
+            f"received {len(registers)} registers, expected {expected_count}"
+        )
+
+    words = [struct.pack(">H", word) for word in registers]
+    if encoding_type == "float32" and encoding["word_order"] == "low_first":
+        words.reverse()
+    if encoding["byte_order"] == "little":
+        words = [word[::-1] for word in words]
+    raw_bytes = b"".join(words)
+
+    format_by_type = {"uint16": ">H", "int16": ">h", "float32": ">f"}
+    raw_value = struct.unpack(format_by_type[encoding_type], raw_bytes)[0]
+    if isinstance(raw_value, float) and not math.isfinite(raw_value):
+        raise ProtocolError("Modbus float32 value is not finite")
+    value = float(raw_value) * float(encoding["scale"]) + float(encoding["offset"])
+    if not math.isfinite(value):
+        raise ProtocolError("decoded engineering value is not finite")
+
+    minimum = float(config["measurement"]["minimum"])
+    maximum = float(config["measurement"]["maximum"])
+    tolerance = max(abs(minimum), abs(maximum), 1.0) * 1e-6
+    if value < minimum - tolerance or value > maximum + tolerance:
+        raise ProtocolError(
+            f"decoded value {value:g} is outside configured range {minimum:g}..{maximum:g}"
+        )
+    return raw_value, value
+
+
+def _json_from_file(path: str) -> Any:
+    try:
+        if path == "-":
+            return json.load(sys.stdin)
+        with Path(path).open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValidationError(f"cannot read configuration JSON: {error}") from error
+
+
+def _config_updates(args: argparse.Namespace) -> list[tuple[tuple[str, ...], Any]]:
+    mapping = {
+        "modbus_port": (("modbus", "port"), args.modbus_port),
+        "unit_id": (("modbus", "unit_id"), args.unit_id),
+        "register_address": (("modbus", "register_address"), args.register_address),
+        "engineering_unit": (
+            ("measurement", "engineering_unit"),
+            args.engineering_unit,
+        ),
+        "custom_unit_label": (
+            ("measurement", "custom_unit_label"),
+            args.custom_unit_label,
+        ),
+        "minimum": (("measurement", "minimum"), args.minimum),
+        "maximum": (("measurement", "maximum"), args.maximum),
+        "encoding_type": (
+            ("measurement", "encoding", "type"),
+            args.encoding_type,
+        ),
+        "scale": (("measurement", "encoding", "scale"), args.scale),
+        "offset": (("measurement", "encoding", "offset"), args.offset),
+        "byte_order": (
+            ("measurement", "encoding", "byte_order"),
+            args.byte_order,
+        ),
+        "word_order": (
+            ("measurement", "encoding", "word_order"),
+            args.word_order,
+        ),
+        "mode": (("generator", "mode"), args.mode),
+        "step": (("generator", "step"), args.step),
+        "period_ms": (("generator", "period_ms"), args.period_ms),
+    }
+    return [item for item in mapping.values() if item[1] is not None]
+
+
+def _set_nested(config: dict[str, Any], path: tuple[str, ...], value: Any) -> None:
+    cursor = config
+    for key in path[:-1]:
+        child = cursor.get(key)
+        if not isinstance(child, dict):
+            raise ValidationError(f"configuration is missing object {'.'.join(path[:-1])}")
+        cursor = child
+    cursor[path[-1]] = value
+
+
+def command_discover(args: argparse.Namespace) -> list[dict[str, Any]]:
+    try:
+        network = ipaddress.ip_network(args.cidr, strict=False)
+    except ValueError as error:
+        raise ValidationError(f"invalid CIDR: {error}") from error
+    if network.version != 4:
+        raise ValidationError("discover currently requires an IPv4 CIDR")
+    if network.prefixlen < 31:
+        host_count = network.num_addresses - 2
+    else:
+        host_count = network.num_addresses
+    if host_count > args.max_hosts:
+        raise ValidationError(
+            f"CIDR contains {host_count} hosts; increase --max-hosts explicitly"
+        )
+    addresses = list(network.hosts())
+
+    def probe(address: ipaddress.IPv4Address) -> dict[str, Any] | None:
+        try:
+            info = api_request(
+                str(address), args.http_port, "/api/v1/info", args.timeout
+            )
+            validate_info(info)
+            return {"host": str(address), "http_port": args.http_port, "info": info}
+        except CliError:
+            return None
+
+    found: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(args.workers, max(len(addresses), 1))) as pool:
+        futures = {pool.submit(probe, address): address for address in addresses}
+        for future in as_completed(futures):
+            result = future.result()
+            if result is not None:
+                found.append(result)
+    found.sort(key=lambda item: ipaddress.ip_address(item["host"]))
+    return found
+
+
+def command_info(args: argparse.Namespace) -> dict[str, Any]:
+    return validate_info(
+        api_request(args.host, args.http_port, "/api/v1/info", args.timeout)
+    )
+
+
+def get_config(args: argparse.Namespace) -> dict[str, Any]:
+    config = api_request(args.host, args.http_port, "/api/v1/config", args.timeout)
+    return validate_config(config)
+
+
+def command_configure(args: argparse.Namespace) -> dict[str, Any]:
+    updates = _config_updates(args)
+    if args.file is not None and args.config_json is not None:
+        raise ValidationError("use only one of --file and --config-json")
+    if args.file is not None:
+        config = _json_from_file(args.file)
+    elif args.config_json is not None:
+        try:
+            config = json.loads(args.config_json)
+        except json.JSONDecodeError as error:
+            raise ValidationError(f"--config-json is malformed: {error}") from error
+    else:
+        if not updates:
+            raise ValidationError("configure requires a configuration source or an update option")
+        config = get_config(args)
+    if not isinstance(config, dict):
+        raise ValidationError("configuration must be a JSON object")
+    config = copy.deepcopy(config)
+    for path, value in updates:
+        _set_nested(config, path, value)
+    measurement = config.get("measurement")
+    encoding = measurement.get("encoding") if isinstance(measurement, dict) else None
+    encoding_type = encoding.get("type") if isinstance(encoding, dict) else None
+    if encoding_type in ("uint16", "int16", "float32"):
+        modbus = config.get("modbus")
+        if isinstance(modbus, dict):
+            modbus["register_count"] = 2 if encoding_type == "float32" else 1
+        if encoding_type != "float32" and args.word_order is None:
+            encoding["word_order"] = "high_first"
+    config = validate_config(config)
+    result = api_request(
+        args.host,
+        args.http_port,
+        "/api/v1/config",
+        args.timeout,
+        method="PUT",
+        body=config,
+    )
+    return validate_config(result)
+
+
+def command_get_value(args: argparse.Namespace) -> dict[str, Any]:
+    result = api_request(args.host, args.http_port, "/api/v1/value", args.timeout)
+    if not isinstance(result, dict) or not _is_number(result.get("value")):
+        raise ProtocolError("value response must contain a numeric value")
+    return result
+
+
+def command_set_value(args: argparse.Namespace) -> dict[str, Any]:
+    config = get_config(args)
+    if config["generator"]["mode"] == "ramp":
+        raise ValidationError("set-value requires generator mode constant or manual")
+    value = validate_value(args.value, config)
+    result = api_request(
+        args.host,
+        args.http_port,
+        "/api/v1/value",
+        args.timeout,
+        method="PUT",
+        body={"value": value},
+    )
+    if not isinstance(result, dict) or not _is_number(result.get("value")):
+        raise ProtocolError("value response must contain a numeric value")
+    return result
+
+
+def command_reset(args: argparse.Namespace) -> dict[str, Any]:
+    result = api_request(
+        args.host,
+        args.http_port,
+        "/api/v1/reset",
+        args.timeout,
+        method="POST",
+        body={"scope": args.scope},
+    )
+    if not isinstance(result, dict):
+        raise ProtocolError("reset response must be a JSON object")
+    return result
+
+
+def command_status(args: argparse.Namespace) -> dict[str, Any]:
+    result = api_request(args.host, args.http_port, "/api/v1/status", args.timeout)
+    if not isinstance(result, dict):
+        raise ProtocolError("status response must be a JSON object")
+    return result
+
+
+def poll(args: argparse.Namespace) -> int:
+    config = get_config(args)
+    modbus = config["modbus"]
+    connection: socket.socket | None = None
+    transaction_id = 0
+    reads = 0
+    errors = 0
+    session_reads = 0
+    next_poll = time.monotonic()
+    try:
+        while args.count == 0 or reads < args.count:
+            try:
+                if connection is None:
+                    connection = socket.create_connection(
+                        (args.host, modbus["port"]), timeout=args.timeout
+                    )
+                    connection.settimeout(args.timeout)
+                    session_reads = 0
+                delay = next_poll - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                transaction_id = (transaction_id + 1) & 0xFFFF
+                connection.sendall(
+                    build_fc04_request(
+                        transaction_id,
+                        modbus["unit_id"],
+                        modbus["register_address"],
+                        modbus["register_count"],
+                    )
+                )
+                registers = receive_fc04_response(
+                    connection,
+                    transaction_id,
+                    modbus["unit_id"],
+                    modbus["register_count"],
+                )
+                raw_value, value = decode_registers(registers, config)
+                reads += 1
+                session_reads += 1
+                result = {
+                    "timestamp": timestamp(),
+                    "host": args.host,
+                    "modbus_port": modbus["port"],
+                    "transaction_id": transaction_id,
+                    "unit_id": modbus["unit_id"],
+                    "function_code": 4,
+                    "register_address": modbus["register_address"],
+                    "register_count": modbus["register_count"],
+                    "registers": registers,
+                    "encoding": config["measurement"]["encoding"]["type"],
+                    "raw_value": raw_value,
+                    "value": value,
+                    "engineering_unit": config["measurement"]["engineering_unit"],
+                }
+                emit_success(result, args.json, stream=True)
+                next_poll += args.interval
+                if next_poll < time.monotonic():
+                    next_poll = time.monotonic() + args.interval
+                if (
+                    args.reconnect_every > 0
+                    and session_reads >= args.reconnect_every
+                    and (args.count == 0 or reads < args.count)
+                ):
+                    connection.close()
+                    connection = None
+            except CliError:
+                raise
+            except (ConnectionError, TimeoutError, socket.timeout, OSError) as error:
+                errors += 1
+                if connection is not None:
+                    connection.close()
+                    connection = None
+                if errors >= args.max_errors:
+                    raise NetworkError(
+                        f"Modbus poll failed after {errors} error(s): {error}"
+                    ) from error
+                time.sleep(args.retry_delay)
+                next_poll = time.monotonic()
+    finally:
+        if connection is not None:
+            connection.close()
+    return EXIT_OK
+
+
+def _add_common_options(parser: ArgumentParser, suppress_defaults: bool = False) -> None:
+    default: Any = argparse.SUPPRESS if suppress_defaults else False
+    parser.add_argument(
+        "--json", action="store_true", default=default, help="emit stable JSON"
+    )
+    parser.add_argument(
+        "--http-port",
+        type=int,
+        default=argparse.SUPPRESS if suppress_defaults else 8080,
+        help="management HTTP port (default: 8080)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=argparse.SUPPRESS if suppress_defaults else 2.0,
+        help="per-operation timeout in seconds (default: 2)",
+    )
+
+
+def build_parser() -> ArgumentParser:
+    parser = ArgumentParser(description=__doc__)
+    _add_common_options(parser)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    discover = subparsers.add_parser("discover", help="find tester boards in an IPv4 CIDR")
+    _add_common_options(discover, True)
+    discover.add_argument("cidr", help="IPv4 network, for example 192.168.30.0/24")
+    discover.add_argument("--workers", type=int, default=32)
+    discover.add_argument("--max-hosts", type=int, default=4096)
+
+    for name, help_text in (
+        ("info", "show board identity and API information"),
+        ("get-config", "show the complete persistent configuration"),
+        ("get-value", "show the current engineering value"),
+        ("status", "show runtime status"),
+    ):
+        command = subparsers.add_parser(name, help=help_text)
+        _add_common_options(command, True)
+        command.add_argument("host")
+
+    configure = subparsers.add_parser("configure", help="replace or update configuration")
+    _add_common_options(configure, True)
+    configure.add_argument("host")
+    configure.add_argument("--file", metavar="PATH", help="full JSON config; '-' reads stdin")
+    configure.add_argument("--config-json", help="full configuration as inline JSON")
+    configure.add_argument("--modbus-port", type=int)
+    configure.add_argument("--unit-id", type=int)
+    configure.add_argument("--register-address", type=int)
+    configure.add_argument("--engineering-unit")
+    configure.add_argument("--custom-unit-label")
+    configure.add_argument("--minimum", type=float)
+    configure.add_argument("--maximum", type=float)
+    configure.add_argument("--encoding-type", choices=("uint16", "int16", "float32"))
+    configure.add_argument("--scale", type=float)
+    configure.add_argument("--offset", type=float)
+    configure.add_argument("--byte-order", choices=("big", "little"))
+    configure.add_argument("--word-order", choices=("high_first", "low_first"))
+    configure.add_argument("--mode", choices=("ramp", "constant", "manual"))
+    configure.add_argument("--step", type=float)
+    configure.add_argument("--period-ms", type=int)
+
+    set_value = subparsers.add_parser("set-value", help="set manual/constant value")
+    _add_common_options(set_value, True)
+    set_value.add_argument("host")
+    set_value.add_argument("value", type=float)
+
+    reset = subparsers.add_parser("reset", help="reset config, value, or both")
+    _add_common_options(reset, True)
+    reset.add_argument("host")
+    reset.add_argument("--scope", choices=("config", "value", "all"), default="all")
+
+    poll_parser = subparsers.add_parser("poll", help="read and validate FC04 using board config")
+    _add_common_options(poll_parser, True)
+    poll_parser.add_argument("host")
+    poll_parser.add_argument("--count", type=int, default=1, help="reads; 0 runs forever")
+    poll_parser.add_argument("--interval", type=float, default=1.0)
+    poll_parser.add_argument("--reconnect-every", type=int, default=0, metavar="READS")
+    poll_parser.add_argument("--max-errors", type=int, default=1)
+    poll_parser.add_argument("--retry-delay", type=float, default=0.5)
+    return parser
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if not 1 <= args.http_port <= 65535:
+        raise ValidationError("--http-port must be between 1 and 65535")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        raise ValidationError("--timeout must be a positive finite number")
+    if args.command == "discover":
+        if args.workers < 1 or args.workers > 256:
+            raise ValidationError("--workers must be between 1 and 256")
+        if args.max_hosts < 1:
+            raise ValidationError("--max-hosts must be positive")
+    if args.command == "poll":
+        if args.count < 0 or args.reconnect_every < 0 or args.max_errors < 1:
+            raise ValidationError("poll counts must be nonnegative and --max-errors positive")
+        if (
+            not math.isfinite(args.interval)
+            or not math.isfinite(args.retry_delay)
+            or args.interval <= 0
+            or args.retry_delay <= 0
+        ):
+            raise ValidationError("poll timing values must be positive and finite")
+
+
+def emit_success(result: Any, json_output: bool, stream: bool = False) -> None:
+    if json_output:
+        print(json.dumps(result, allow_nan=False, sort_keys=True, separators=(",", ":")), flush=stream)
+    else:
+        print(json.dumps(result, allow_nan=False, indent=2, sort_keys=True), flush=stream)
+
+
+def emit_error(error: CliError, json_output: bool) -> None:
+    if json_output:
+        detail: dict[str, Any] = {"code": error.code, "message": str(error)}
+        if isinstance(error, ApiError):
+            detail["http_status"] = error.status
+            if error.response is not None:
+                detail["response"] = error.response
+        print(
+            json.dumps({"error": detail}, allow_nan=False, sort_keys=True, separators=(",", ":")),
+            file=sys.stderr,
+        )
+    else:
+        print(f"error: {error}", file=sys.stderr)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    json_requested = "--json" in raw_argv
+    try:
+        args = build_parser().parse_args(raw_argv)
+        validate_args(args)
+        handlers = {
+            "discover": command_discover,
+            "info": command_info,
+            "get-config": get_config,
+            "configure": command_configure,
+            "get-value": command_get_value,
+            "set-value": command_set_value,
+            "reset": command_reset,
+            "status": command_status,
+        }
+        if args.command == "poll":
+            return poll(args)
+        result = handlers[args.command](args)
+        emit_success(result, args.json)
+        return EXIT_OK
+    except KeyboardInterrupt:
+        error = CliError("interrupted", EXIT_INTERRUPT, "interrupted")
+        emit_error(error, json_requested)
+        return EXIT_INTERRUPT
+    except CliError as error:
+        emit_error(error, json_requested)
+        return error.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -11,6 +11,7 @@
 #include "freertos/task.h"
 
 #include "ota_server.h"
+#include "management_api.h"
 
 #define OTA_RECEIVE_BUFFER_SIZE 1024
 #define OTA_MAX_CONSECUTIVE_TIMEOUTS 3
@@ -148,6 +149,9 @@ esp_err_t ota_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = OTA_SERVER_PORT;
     config.stack_size = OTA_SERVER_STACK_SIZE;
+    config.max_uri_handlers = 12;
+    config.max_open_sockets = 3;
+    config.lru_purge_enable = true;
 
     esp_err_t err = httpd_start(&server, &config);
     if (err != ESP_OK) {
@@ -171,6 +175,9 @@ esp_err_t ota_server_start(void)
     err = httpd_register_uri_handler(server, &health_uri);
     if (err == ESP_OK) {
         err = httpd_register_uri_handler(server, &ota_uri);
+    }
+    if (err == ESP_OK) {
+        err = management_api_register(server);
     }
 
     if (err != ESP_OK) {

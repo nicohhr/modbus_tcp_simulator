@@ -1,0 +1,564 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Modbus TCP Tester Management API",
+    "version": "1.0.0",
+    "description": "Versioned management API for a configurable FC04 Modbus TCP tester. The ESP32 remains a server: clients choose which board to manage and poll, and there is no outbound SCADA destination. HTTP management and OTA on port 8080 are unauthenticated plaintext for an isolated learning network only. They are not production-safe and must not be exposed to untrusted networks. Every unlisted route returns the Error schema with HTTP 404 and error.code not_found."
+  },
+  "servers": [
+    {
+      "url": "http://{board}:8080",
+      "description": "Tester board on the isolated learning network",
+      "variables": {
+        "board": {
+          "default": "192.168.30.77",
+          "description": "Board DHCP address or hostname"
+        }
+      }
+    }
+  ],
+  "security": [],
+  "tags": [
+    {
+      "name": "identity",
+      "description": "Board recognition and capabilities"
+    },
+    {
+      "name": "configuration",
+      "description": "Persistent Modbus and generator configuration"
+    },
+    {
+      "name": "value",
+      "description": "Live generated measurement"
+    },
+    {
+      "name": "operations",
+      "description": "Reset and status operations"
+    }
+  ],
+  "paths": {
+    "/api/v1/info": {
+      "get": {
+        "tags": ["identity"],
+        "summary": "Identify a tester board",
+        "description": "The CLI uses api_version and device_type to recognize CIDR discovery candidates.",
+        "operationId": "getTesterInfo",
+        "responses": {
+          "200": {
+            "description": "Tester identity and supported protocol features",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Info"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "tags": ["configuration"],
+        "summary": "Read the active persistent configuration",
+        "operationId": "getTesterConfig",
+        "responses": {
+          "200": {
+            "description": "Complete active configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      },
+      "put": {
+        "tags": ["configuration"],
+        "summary": "Atomically replace the persistent configuration",
+        "description": "This is a strict full-resource replacement: all fields are required and unknown fields are rejected. The server validates all cross-field range, encoding, address-width, byte-order, and word-order constraints before persisting or applying anything. A port change signals the dedicated Modbus task to close existing clients and safely rebind the listener.",
+        "operationId": "replaceTesterConfig",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Config"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Configuration validated, persisted, and applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/MalformedJson"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/v1/value": {
+      "get": {
+        "tags": ["value"],
+        "summary": "Read the live measurement",
+        "operationId": "getTesterValue",
+        "responses": {
+          "200": {
+            "description": "Current engineering value, unit label, and generator mode",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Value"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      },
+      "put": {
+        "tags": ["value"],
+        "summary": "Set the held measurement",
+        "description": "Accepted only in manual or constant mode. The value must be finite, within the inclusive configured engineering range, and map to a representable raw value using the configured scaling and encoding. Nonrepresentable integer values are rejected rather than silently quantized.",
+        "operationId": "setTesterValue",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetValueRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Value accepted and applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Value"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/MalformedJson"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/v1/reset": {
+      "post": {
+        "tags": ["operations"],
+        "summary": "Reset persistent configuration and/or the live value",
+        "description": "An omitted body is equivalent to {\"scope\":\"all\"}. Scope config restores and persists factory configuration; it preserves the live value when valid under the defaults, otherwise it uses the default minimum. Scope value keeps configuration and resets the live value to the configured minimum. Scope all restores/persists factory configuration and resets the value to the factory minimum. This operation does not reboot the board.",
+        "operationId": "resetTester",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Requested reset completed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResetResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/MalformedJson"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationError"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    },
+    "/api/v1/status": {
+      "get": {
+        "tags": ["operations"],
+        "summary": "Read runtime health and listener state",
+        "operationId": "getTesterStatus",
+        "responses": {
+          "200": {
+            "description": "Runtime health, heap, network-readiness, and Modbus listener status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Config": {
+        "$ref": "../schemas/tester-config-v1.json"
+      },
+      "Info": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "api_version",
+          "device_type",
+          "firmware_version",
+          "board_id",
+          "management_security",
+          "capabilities"
+        ],
+        "properties": {
+          "api_version": {
+            "const": "v1"
+          },
+          "device_type": {
+            "const": "modbus-tcp-tester"
+          },
+          "board_id": {
+            "description": "Stable board identifier suitable for disambiguating discovery results.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{2}(:[0-9a-f]{2}){5}$"
+          },
+          "firmware_version": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities"
+          },
+          "management_security": {
+            "description": "This value is an explicit warning: management and OTA are unauthenticated plaintext for an isolated learning network only and are not production-safe.",
+            "const": "unauthenticated_plaintext"
+          }
+        }
+      },
+      "Capabilities": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "fc04_input_registers",
+          "persistent_config",
+          "encodings"
+        ],
+        "properties": {
+          "fc04_input_registers": {
+            "const": true
+          },
+          "persistent_config": {
+            "const": true
+          },
+          "encodings": {
+            "type": "array",
+            "uniqueItems": true,
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "enum": ["uint16", "int16", "float32"]
+            },
+            "allOf": [
+              {
+                "contains": {
+                  "const": "uint16"
+                }
+              },
+              {
+                "contains": {
+                  "const": "int16"
+                }
+              },
+              {
+                "contains": {
+                  "const": "float32"
+                }
+              }
+            ]
+          }
+        }
+      },
+      "SetValueRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["value"],
+        "properties": {
+          "value": {
+            "description": "Finite engineering value, not a raw register value.",
+            "type": "number",
+            "minimum": -3.402823466e+38,
+            "maximum": 3.402823466e+38
+          }
+        }
+      },
+      "Value": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "value",
+          "engineering_unit",
+          "custom_unit_label",
+          "mode"
+        ],
+        "properties": {
+          "value": {
+            "description": "Current decoded engineering value.",
+            "type": "number",
+            "minimum": -3.402823466e+38,
+            "maximum": 3.402823466e+38
+          },
+          "engineering_unit": {
+            "type": "string",
+            "enum": [
+              "degC",
+              "degF",
+              "percent",
+              "bar",
+              "psi",
+              "volt",
+              "ampere",
+              "custom"
+            ]
+          },
+          "custom_unit_label": {
+            "type": "string",
+            "maxLength": 31
+          },
+          "mode": {
+            "type": "string",
+            "enum": ["ramp", "constant", "manual"]
+          }
+        }
+      },
+      "ResetRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope"],
+        "properties": {
+          "scope": {
+            "description": "config restores/persists factory configuration, value resets the live value to the applicable minimum, and all performs both.",
+            "type": "string",
+            "enum": ["config", "value", "all"],
+            "default": "all"
+          }
+        }
+      },
+      "ResetResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status", "scope"],
+        "properties": {
+          "status": {
+            "const": "reset"
+          },
+          "scope": {
+            "type": "string",
+            "enum": ["config", "value", "all"]
+          }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "uptime_ms",
+          "free_heap_bytes",
+          "config_revision",
+          "network_ready",
+          "modbus"
+        ],
+        "properties": {
+          "status": {
+            "const": "ok"
+          },
+          "uptime_ms": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "config_revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "free_heap_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "network_ready": {
+            "type": "boolean"
+          },
+          "modbus": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["listening", "port", "active_clients"],
+            "properties": {
+              "listening": {
+                "type": "boolean"
+              },
+              "port": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "active_clients": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      },
+      "Error": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["error"],
+        "properties": {
+          "error": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["code", "message"],
+            "properties": {
+              "code": {
+                "description": "Stable machine-readable error code.",
+                "type": "string",
+                "enum": [
+                  "malformed_json",
+                  "incomplete_body",
+                  "invalid_config",
+                  "invalid_value",
+                  "invalid_reset",
+                  "body_too_large",
+                  "persistence_failed",
+                  "not_found",
+                  "internal_error"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "MalformedJson": {
+        "description": "Request body is absent when required, truncated, or not valid JSON",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "examples": {
+              "malformed": {
+                "value": {
+                  "error": {
+                    "code": "malformed_json",
+                    "message": "body must be one valid JSON object"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ValidationError": {
+        "description": "JSON is syntactically valid but violates the resource schema, a cross-field constraint, or the current generator mode. error.code is invalid_config, invalid_value, or invalid_reset according to the operation.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "examples": {
+              "invalidRange": {
+                "value": {
+                  "error": {
+                    "code": "invalid_config",
+                    "message": "measurement minimum must be less than maximum"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "PayloadTooLarge": {
+        "description": "Request body exceeds the 4096-byte bounded JSON-body limit",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Internal persistence or runtime failure",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    }
+  }
+}

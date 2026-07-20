@@ -2,7 +2,8 @@
 
 The firmware prints `Hello World` once per second, obtains its address through
 W5500 Ethernet DHCP, accepts push-only application OTA updates on port 8080,
-and exposes a simulated temperature to Modbus TCP polling clients.
+and exposes a configurable FC04 measurement to Modbus TCP polling clients. A
+versioned HTTP API and standard-library Python CLI manage each tester board.
 
 ## Target board
 
@@ -35,6 +36,7 @@ idf.py build
 1. [Connect the W5500 using Ethernet and DHCP](docs/01_ETHERNET_DHCP.md)
 2. [Add application updates over Ethernet](docs/02_ETHERNET_OTA.md)
 3. [Expose simulated temperature with Modbus TCP](docs/03_MODBUS_TEMPERATURE_SERVER.md)
+4. [Configure and automate the Modbus tester](docs/MODBUS_TESTER_CLI.md)
 
 Complete the first guide before starting the second. OTA depends on a reliable
 Ethernet connection.

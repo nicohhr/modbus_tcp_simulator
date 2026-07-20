@@ -14,6 +14,7 @@
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 #include "sdkconfig.h"
+#include "tester_config.h"
 
 #define MODBUS_NETWORK_READY_BIT BIT0
 #define MODBUS_READ_INPUT_REGISTERS 0x04
@@ -28,13 +29,10 @@
 #define MODBUS_SEND_TIMEOUT_MS 750
 #define MODBUS_CLIENT_IDLE_TIMEOUT_MS 30000
 #define MODBUS_RETRY_DELAY_MS 1000
-#define MODBUS_MIN_TEMPERATURE_TENTHS 0
-#define MODBUS_MAX_TEMPERATURE_TENTHS 1200
-#define MODBUS_TEMPERATURE_PERIOD_MS 1000
 #define MODBUS_SERVER_TASK_STACK_SIZE 5120
-#define MODBUS_TEMPERATURE_TASK_STACK_SIZE 2048
+#define MODBUS_GENERATOR_TASK_STACK_SIZE 3072
 #define MODBUS_SERVER_TASK_PRIORITY 5
-#define MODBUS_TEMPERATURE_TASK_PRIORITY 4
+#define MODBUS_GENERATOR_TASK_PRIORITY 4
 
 typedef struct {
     int socket_fd;
@@ -47,9 +45,11 @@ typedef struct {
 static const char *TAG = "modbus_server";
 static EventGroupHandle_t network_events;
 static TaskHandle_t server_task_handle;
-static TaskHandle_t temperature_task_handle;
-static portMUX_TYPE temperature_lock = portMUX_INITIALIZER_UNLOCKED;
-static uint16_t temperature_tenths = MODBUS_MIN_TEMPERATURE_TENTHS;
+static TaskHandle_t generator_task_handle;
+static volatile bool listener_is_active;
+static volatile uint16_t listener_port;
+static volatile uint8_t active_client_count;
+static portMUX_TYPE status_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static uint16_t read_u16_be(const uint8_t *data)
 {
@@ -67,27 +67,15 @@ static bool network_is_ready(void)
     return (xEventGroupGetBits(network_events) & MODBUS_NETWORK_READY_BIT) != 0;
 }
 
-static uint16_t get_temperature_tenths(void)
-{
-    portENTER_CRITICAL(&temperature_lock);
-    uint16_t value = temperature_tenths;
-    portEXIT_CRITICAL(&temperature_lock);
-    return value;
-}
-
-static void temperature_task(void *argument)
+static void generator_task(void *argument)
 {
     (void)argument;
-    TickType_t last_wake = xTaskGetTickCount();
-
     while (true) {
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(MODBUS_TEMPERATURE_PERIOD_MS));
-
-        portENTER_CRITICAL(&temperature_lock);
-        temperature_tenths = temperature_tenths >= MODBUS_MAX_TEMPERATURE_TENTHS
-                                 ? MODBUS_MIN_TEMPERATURE_TENTHS
-                                 : temperature_tenths + 1;
-        portEXIT_CRITICAL(&temperature_lock);
+        tester_config_t config;
+        tester_config_get(&config, NULL);
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(config.period_ms)) == 0) {
+            tester_generator_advance();
+        }
     }
 }
 
@@ -122,7 +110,7 @@ static bool make_nonblocking(int socket_fd)
     return flags >= 0 && fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
-static int create_listen_socket(void)
+static int create_listen_socket(uint16_t port)
 {
     int socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (socket_fd < 0) {
@@ -141,18 +129,18 @@ static int create_listen_socket(void)
 
     struct sockaddr_in address = {
         .sin_family = AF_INET,
-        .sin_port = htons(CONFIG_MODBUS_TCP_PORT),
+        .sin_port = htons(port),
         .sin_addr.s_addr = htonl(INADDR_ANY),
     };
     if (bind(socket_fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
         listen(socket_fd, MODBUS_MAX_CLIENTS) < 0) {
         ESP_LOGE(TAG, "Could not listen on Modbus TCP port %d: errno %d",
-                 CONFIG_MODBUS_TCP_PORT, errno);
+                 port, errno);
         close(socket_fd);
         return -1;
     }
 
-    ESP_LOGI(TAG, "Listening on Modbus TCP port %d", CONFIG_MODBUS_TCP_PORT);
+    ESP_LOGI(TAG, "Listening on Modbus TCP port %u", (unsigned int)port);
     return socket_fd;
 }
 
@@ -229,7 +217,11 @@ static bool process_request(modbus_client_t *client, const uint8_t *frame, size_
         return false;
     }
 
-    if (unit_id != CONFIG_MODBUS_UNIT_ID) {
+    tester_config_t config;
+    double value;
+    tester_state_get(&config, &value, NULL);
+
+    if (unit_id != config.unit_id) {
         ESP_LOGW(TAG, "Ignoring transaction %u from %s for unit %u",
                  transaction_id, client->peer, unit_id);
         return true;
@@ -252,27 +244,32 @@ static bool process_request(modbus_client_t *client, const uint8_t *frame, size_
         return send_exception(client, transaction_id, unit_id, function,
                               MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
     }
-    if (register_address != CONFIG_MODBUS_INPUT_REGISTER_ADDRESS || quantity != 1) {
+    if (register_address != config.register_address ||
+        quantity != config.register_count) {
         return send_exception(client, transaction_id, unit_id, function,
                               MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS);
     }
 
-    uint16_t value = get_temperature_tenths();
-    uint8_t response[11];
+    uint8_t encoded[4];
+    size_t encoded_length = tester_encode_value(&config, value, encoded);
+    uint8_t response[13];
     write_u16_be(&response[0], transaction_id);
     write_u16_be(&response[2], 0);
-    write_u16_be(&response[4], 5);
+    write_u16_be(&response[4], (uint16_t)(3 + encoded_length));
     response[6] = unit_id;
     response[7] = MODBUS_READ_INPUT_REGISTERS;
-    response[8] = 2;
-    write_u16_be(&response[9], value);
+    response[8] = (uint8_t)encoded_length;
+    memcpy(&response[9], encoded, encoded_length);
 
-    if (!send_frame(client, response, sizeof(response))) {
+    if (!send_frame(client, response, 9 + encoded_length)) {
         return false;
     }
 
-    ESP_LOGI(TAG, "Read served: peer=%s transaction=%u temperature=%u.%u C",
-             client->peer, transaction_id, value / 10, value % 10);
+    ESP_LOGI(TAG, "Read served: peer=%s transaction=%u value=%.6g %s",
+             client->peer, transaction_id, value,
+             strcmp(config.engineering_unit, "custom") == 0
+                 ? config.custom_unit_label
+                 : config.engineering_unit);
     return true;
 }
 
@@ -361,6 +358,19 @@ static void accept_clients(int listen_socket, modbus_client_t clients[MODBUS_MAX
     }
 }
 
+static void update_active_client_count(modbus_client_t clients[MODBUS_MAX_CLIENTS])
+{
+    uint8_t count = 0;
+    for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
+        if (clients[index].socket_fd >= 0) {
+            count++;
+        }
+    }
+    portENTER_CRITICAL(&status_lock);
+    active_client_count = count;
+    portEXIT_CRITICAL(&status_lock);
+}
+
 static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLIENTS])
 {
     while (network_is_ready()) {
@@ -394,6 +404,7 @@ static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLI
 
         if (selected > 0 && FD_ISSET(listen_socket, &read_fds)) {
             accept_clients(listen_socket, clients);
+            update_active_client_count(clients);
         }
 
         for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
@@ -405,6 +416,7 @@ static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLI
             if (selected > 0 && FD_ISSET(client->socket_fd, &read_fds) &&
                 !receive_client_data(client)) {
                 close_client(client);
+                update_active_client_count(clients);
                 continue;
             }
 
@@ -412,6 +424,7 @@ static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLI
                 pdMS_TO_TICKS(MODBUS_CLIENT_IDLE_TIMEOUT_MS)) {
                 ESP_LOGW(TAG, "Closing idle client: %s", client->peer);
                 close_client(client);
+                update_active_client_count(clients);
             }
         }
     }
@@ -430,14 +443,30 @@ static void server_task(void *argument)
                             pdFALSE, pdTRUE, portMAX_DELAY);
         ulTaskNotifyTake(pdTRUE, 0);
 
-        int listen_socket = create_listen_socket();
+        tester_config_t config;
+        tester_config_get(&config, NULL);
+        portENTER_CRITICAL(&status_lock);
+        listener_is_active = false;
+        listener_port = 0;
+        portEXIT_CRITICAL(&status_lock);
+        int listen_socket = create_listen_socket(config.modbus_port);
         if (listen_socket < 0) {
             vTaskDelay(pdMS_TO_TICKS(MODBUS_RETRY_DELAY_MS));
             continue;
         }
 
+        portENTER_CRITICAL(&status_lock);
+        listener_port = config.modbus_port;
+        listener_is_active = true;
+        portEXIT_CRITICAL(&status_lock);
         run_server(listen_socket, clients);
+        portENTER_CRITICAL(&status_lock);
+        listener_is_active = false;
+        portEXIT_CRITICAL(&status_lock);
         close_all_clients(clients);
+        portENTER_CRITICAL(&status_lock);
+        active_client_count = 0;
+        portEXIT_CRITICAL(&status_lock);
         close(listen_socket);
         ESP_LOGI(TAG, "Listener stopped for network transition");
     }
@@ -449,15 +478,20 @@ esp_err_t modbus_server_start(void)
         return ESP_OK;
     }
 
+    esp_err_t err = tester_config_init();
+    if (err != ESP_OK) {
+        return err;
+    }
+
     network_events = xEventGroupCreate();
     if (network_events == NULL) {
         return ESP_ERR_NO_MEM;
     }
 
-    if (xTaskCreate(temperature_task, "modbus_temperature",
-                    MODBUS_TEMPERATURE_TASK_STACK_SIZE, NULL,
-                    MODBUS_TEMPERATURE_TASK_PRIORITY,
-                    &temperature_task_handle) != pdPASS) {
+    if (xTaskCreate(generator_task, "modbus_generator",
+                    MODBUS_GENERATOR_TASK_STACK_SIZE, NULL,
+                    MODBUS_GENERATOR_TASK_PRIORITY,
+                    &generator_task_handle) != pdPASS) {
         vEventGroupDelete(network_events);
         network_events = NULL;
         return ESP_ERR_NO_MEM;
@@ -466,17 +500,43 @@ esp_err_t modbus_server_start(void)
     if (xTaskCreate(server_task, "modbus_server", MODBUS_SERVER_TASK_STACK_SIZE,
                     NULL, MODBUS_SERVER_TASK_PRIORITY,
                     &server_task_handle) != pdPASS) {
-        vTaskDelete(temperature_task_handle);
-        temperature_task_handle = NULL;
+        vTaskDelete(generator_task_handle);
+        generator_task_handle = NULL;
         vEventGroupDelete(network_events);
         network_events = NULL;
         return ESP_ERR_NO_MEM;
     }
 
-    ESP_LOGI(TAG, "Configured port %d, unit %d, input register %u",
-             CONFIG_MODBUS_TCP_PORT, CONFIG_MODBUS_UNIT_ID,
-             (unsigned int)CONFIG_MODBUS_INPUT_REGISTER_ADDRESS);
+    tester_config_t config;
+    tester_config_get(&config, NULL);
+    ESP_LOGI(TAG, "Configured port %u, unit %u, input register %u count %u",
+             (unsigned int)config.modbus_port, (unsigned int)config.unit_id,
+             (unsigned int)config.register_address,
+             (unsigned int)config.register_count);
     return ESP_OK;
+}
+
+void modbus_server_reconfigure(void)
+{
+    if (server_task_handle != NULL) {
+        xTaskNotifyGive(server_task_handle);
+    }
+    if (generator_task_handle != NULL) {
+        xTaskNotifyGive(generator_task_handle);
+    }
+}
+
+void modbus_server_get_status(modbus_server_status_t *status)
+{
+    if (status == NULL) {
+        return;
+    }
+    status->network_ready = network_events != NULL && network_is_ready();
+    portENTER_CRITICAL(&status_lock);
+    status->listening = listener_is_active;
+    status->port = listener_port;
+    status->active_clients = active_client_count;
+    portEXIT_CRITICAL(&status_lock);
 }
 
 void modbus_server_set_network_ready(bool ready)

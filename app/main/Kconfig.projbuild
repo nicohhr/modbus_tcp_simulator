@@ -1,20 +1,21 @@
-menu "Modbus TCP temperature server"
+menu "Modbus TCP tester defaults"
 
     config MODBUS_TCP_PORT
         int "Modbus TCP listen port"
         range 1 65535
         default 502
         help
-            Modbus TCP normally uses port 502. An unprivileged port such as
-            1502 is convenient for development testing.
+            Factory default persisted by the management API. Modbus TCP
+            normally uses port 502. An unprivileged port such as 1502 is
+            convenient for development testing.
 
     config MODBUS_UNIT_ID
         int "Modbus unit identifier"
         range 1 247
         default 1
         help
-            Unit identifier used in the MBAP header. Confirm this value with
-            the production SCADA/integrator before deployment.
+            Factory-default unit identifier used in the MBAP header. It can be
+            changed per board through the management API.
 
     config MODBUS_INPUT_REGISTER_ADDRESS
         hex "Input register wire address"
@@ -23,6 +24,6 @@ menu "Modbus TCP temperature server"
         help
             Zero-based input-register address encoded on the wire. Address
             zero is often displayed as input register 30001 by SCADA tools.
-            Confirm the mapping before production deployment.
+            The address can be changed per board through the management API.
 
 endmenu

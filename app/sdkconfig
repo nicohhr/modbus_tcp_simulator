@@ -989,7 +989,7 @@ CONFIG_PARTITION_TABLE_MD5=y
 # end of Partition Table
 
 #
-# Modbus TCP temperature server
+# Modbus TCP tester defaults
 #
 # default:
 CONFIG_MODBUS_TCP_PORT=502
@@ -997,7 +997,7 @@ CONFIG_MODBUS_TCP_PORT=502
 CONFIG_MODBUS_UNIT_ID=1
 # default:
 CONFIG_MODBUS_INPUT_REGISTER_ADDRESS=0x0000
-# end of Modbus TCP temperature server
+# end of Modbus TCP tester defaults
 
 #
 # Compiler options
@@ -3627,6 +3627,15 @@ CONFIG_WL_SECTOR_SIZE_4096=y
 # default:
 CONFIG_WL_SECTOR_SIZE=4096
 # end of Wear Levelling
+
+#
+# cJSON
+#
+# default:
+CONFIG_CJSON_NESTING_LIMIT=1000
+# default:
+CONFIG_CJSON_CIRCULAR_LIMIT=10000
+# end of cJSON
 # end of Component config
 
 # default:

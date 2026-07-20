@@ -1,0 +1,344 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://modbus-tester.local/schemas/tester-config-v1.json",
+  "title": "Modbus TCP tester configuration v1",
+  "description": "Complete persistent configuration for the isolated-lab Modbus TCP tester. PUT /api/v1/config replaces this resource atomically. HTTP management and OTA are unauthenticated plaintext and are not production-safe.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "modbus",
+    "measurement",
+    "generator"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Persistent configuration schema version.",
+      "const": 1
+    },
+    "modbus": {
+      "$ref": "#/$defs/modbus"
+    },
+    "measurement": {
+      "$ref": "#/$defs/measurement"
+    },
+    "generator": {
+      "$ref": "#/$defs/generator"
+    }
+  },
+  "$defs": {
+    "modbus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "port",
+        "unit_id",
+        "table",
+        "function_code",
+        "register_address",
+        "register_count"
+      ],
+      "properties": {
+        "port": {
+          "description": "TCP listen port. Port 8080 is reserved for HTTP management/OTA. A successful change closes existing clients and rebinds the listener.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "not": {
+            "const": 8080
+          },
+          "default": 502
+        },
+        "unit_id": {
+          "description": "Unit identifier expected in the Modbus MBAP header.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 247,
+          "default": 1
+        },
+        "table": {
+          "description": "The v1 contract exposes only the Modbus input-register table.",
+          "const": "input_registers"
+        },
+        "function_code": {
+          "description": "Read Input Registers (FC04).",
+          "const": 4
+        },
+        "register_address": {
+          "description": "Zero-based wire address. Address 0 is commonly displayed as input register 30001.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535,
+          "default": 0
+        },
+        "register_count": {
+          "description": "Derived width: one register for uint16/int16 and two adjacent registers for float32.",
+          "type": "integer",
+          "enum": [1, 2],
+          "default": 1
+        }
+      }
+    },
+    "measurement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engineering_unit",
+        "custom_unit_label",
+        "minimum",
+        "maximum",
+        "encoding"
+      ],
+      "properties": {
+        "engineering_unit": {
+          "description": "Stable engineering-unit identifier. Use custom with a non-empty custom_unit_label for another unit.",
+          "type": "string",
+          "enum": [
+            "degC",
+            "degF",
+            "percent",
+            "bar",
+            "psi",
+            "volt",
+            "ampere",
+            "custom"
+          ],
+          "default": "degC"
+        },
+        "custom_unit_label": {
+          "description": "Human-readable unit label. Required only when engineering_unit is custom; otherwise it must be empty.",
+          "type": "string",
+          "maxLength": 31,
+          "default": ""
+        },
+        "minimum": {
+          "description": "Inclusive minimum engineering value. It must be less than maximum, map to the selected encoding, and be finite.",
+          "type": "number",
+          "minimum": -3.402823466e+38,
+          "maximum": 3.402823466e+38,
+          "default": 0
+        },
+        "maximum": {
+          "description": "Inclusive maximum engineering value. It must be greater than minimum, map to the selected encoding, and be finite.",
+          "type": "number",
+          "minimum": -3.402823466e+38,
+          "maximum": 3.402823466e+38,
+          "default": 120
+        },
+        "encoding": {
+          "$ref": "#/$defs/encoding"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "engineering_unit": {
+                "const": "custom"
+              }
+            },
+            "required": ["engineering_unit"]
+          },
+          "then": {
+            "properties": {
+              "custom_unit_label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 31,
+                "pattern": "^[A-Za-z0-9 _%./-]+$"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "custom_unit_label": {
+                "const": ""
+              }
+            }
+          }
+        }
+      ]
+    },
+    "encoding": {
+      "description": "Wire-value transform: engineering_value = raw_value * scale + offset. Integer encodings reject range endpoints, generator steps, and requested held values that do not map to representable integer raw values. Each Modbus register is transmitted as two bytes in byte_order; float32 register placement follows word_order.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "scale",
+        "offset",
+        "byte_order",
+        "word_order"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["uint16", "int16", "float32"],
+          "default": "uint16"
+        },
+        "scale": {
+          "description": "Finite positive multiplier in engineering_value = raw_value * scale + offset.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 3.402823466e+38,
+          "default": 0.1
+        },
+        "offset": {
+          "description": "Finite additive offset in engineering_value = raw_value * scale + offset.",
+          "type": "number",
+          "minimum": -3.402823466e+38,
+          "maximum": 3.402823466e+38,
+          "default": 0
+        },
+        "byte_order": {
+          "description": "Byte order within each 16-bit Modbus register.",
+          "type": "string",
+          "enum": ["big", "little"],
+          "default": "big"
+        },
+        "word_order": {
+          "description": "Order of 16-bit words. Single-register encodings require high_first.",
+          "type": "string",
+          "enum": ["high_first", "low_first"],
+          "default": "high_first"
+        }
+      }
+    },
+    "generator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "step", "period_ms"],
+      "properties": {
+        "mode": {
+          "description": "ramp advances and wraps at the configured range; constant and manual hold the current value and permit PUT /api/v1/value.",
+          "type": "string",
+          "enum": ["ramp", "constant", "manual"],
+          "default": "ramp"
+        },
+        "step": {
+          "description": "Finite positive engineering-value increment used by ramp. It must be representable by the selected encoding and cannot exceed maximum - minimum.",
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 3.402823466e+38,
+          "default": 0.1
+        },
+        "period_ms": {
+          "description": "Generator update period in milliseconds. Retained in constant/manual modes for a stable complete resource.",
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 3600000,
+          "default": 1000
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "measurement": {
+            "properties": {
+              "encoding": {
+                "properties": {
+                  "type": {
+                    "enum": ["uint16", "int16"]
+                  }
+                },
+                "required": ["type"]
+              }
+            },
+            "required": ["encoding"]
+          }
+        },
+        "required": ["measurement"]
+      },
+      "then": {
+        "properties": {
+          "modbus": {
+            "properties": {
+              "register_count": {
+                "const": 1
+              }
+            }
+          },
+          "measurement": {
+            "properties": {
+              "encoding": {
+                "properties": {
+                  "word_order": {
+                    "const": "high_first"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "measurement": {
+            "properties": {
+              "encoding": {
+                "properties": {
+                  "type": {
+                    "const": "float32"
+                  }
+                },
+                "required": ["type"]
+              }
+            },
+            "required": ["encoding"]
+          }
+        },
+        "required": ["measurement"]
+      },
+      "then": {
+        "properties": {
+          "modbus": {
+            "properties": {
+              "register_address": {
+                "maximum": 65534
+              },
+              "register_count": {
+                "const": 2
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "examples": [
+    {
+      "schema_version": 1,
+      "modbus": {
+        "port": 502,
+        "unit_id": 1,
+        "table": "input_registers",
+        "function_code": 4,
+        "register_address": 0,
+        "register_count": 1
+      },
+      "measurement": {
+        "engineering_unit": "degC",
+        "custom_unit_label": "",
+        "minimum": 0,
+        "maximum": 120,
+        "encoding": {
+          "type": "uint16",
+          "scale": 0.1,
+          "offset": 0,
+          "byte_order": "big",
+          "word_order": "high_first"
+        }
+      },
+      "generator": {
+        "mode": "ramp",
+        "step": 0.1,
+        "period_ms": 1000
+      }
+    }
+  ]
+}

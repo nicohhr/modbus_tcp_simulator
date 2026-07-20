@@ -1,5 +1,7 @@
 # Documentation
 
+- [Modbus tester API and CLI](MODBUS_TESTER_CLI.md)
+
 ## Hands-on exercises
 
 Work through these in order:
