@@ -1,21 +1,12 @@
-menu "Modbus TCP temperature uplink"
+menu "Modbus TCP temperature server"
 
-    config MODBUS_SCADA_IPV4
-        string "SCADA destination IPv4 address"
-        default "192.0.2.1"
-        help
-            IPv4 address of the Modbus TCP receiver. The default is an
-            IANA TEST-NET-1 documentation address and is intentionally not a
-            production SCADA address. Set the real destination for each
-            deployment with menuconfig.
-
-    config MODBUS_SCADA_PORT
-        int "SCADA destination TCP port"
+    config MODBUS_TCP_PORT
+        int "Modbus TCP listen port"
         range 1 65535
         default 502
         help
             Modbus TCP normally uses port 502. An unprivileged port such as
-            1502 is convenient for a development receiver.
+            1502 is convenient for development testing.
 
     config MODBUS_UNIT_ID
         int "Modbus unit identifier"
@@ -25,13 +16,13 @@ menu "Modbus TCP temperature uplink"
             Unit identifier used in the MBAP header. Confirm this value with
             the production SCADA/integrator before deployment.
 
-    config MODBUS_REGISTER_ADDRESS
-        hex "Holding register wire address"
+    config MODBUS_INPUT_REGISTER_ADDRESS
+        hex "Input register wire address"
         range 0x0000 0xffff
         default 0x0000
         help
-            Zero-based holding-register address encoded on the wire. Address
-            zero is often displayed as holding register 40001 by SCADA tools.
+            Zero-based input-register address encoded on the wire. Address
+            zero is often displayed as input register 30001 by SCADA tools.
             Confirm the mapping before production deployment.
 
 endmenu

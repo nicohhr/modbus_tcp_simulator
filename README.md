@@ -2,7 +2,7 @@
 
 The firmware prints `Hello World` once per second, obtains its address through
 W5500 Ethernet DHCP, accepts push-only application OTA updates on port 8080,
-and sends a simulated temperature to a configurable Modbus TCP receiver.
+and exposes a simulated temperature to Modbus TCP polling clients.
 
 ## Target board
 
@@ -34,7 +34,7 @@ idf.py build
 
 1. [Connect the W5500 using Ethernet and DHCP](docs/01_ETHERNET_DHCP.md)
 2. [Add application updates over Ethernet](docs/02_ETHERNET_OTA.md)
-3. [Send simulated temperature with Modbus TCP](docs/03_MODBUS_TEMPERATURE_UPLINK.md)
+3. [Expose simulated temperature with Modbus TCP](docs/03_MODBUS_TEMPERATURE_SERVER.md)
 
 Complete the first guide before starting the second. OTA depends on a reliable
 Ethernet connection.

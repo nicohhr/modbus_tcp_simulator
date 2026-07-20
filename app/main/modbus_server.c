@@ -1,0 +1,497 @@
+#include "modbus_server.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/task.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
+#include "sdkconfig.h"
+
+#define MODBUS_NETWORK_READY_BIT BIT0
+#define MODBUS_READ_INPUT_REGISTERS 0x04
+#define MODBUS_EXCEPTION_ILLEGAL_FUNCTION 0x01
+#define MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS 0x02
+#define MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE 0x03
+#define MODBUS_MAX_PDU_SIZE 253
+#define MODBUS_MAX_ADU_SIZE (6 + 1 + MODBUS_MAX_PDU_SIZE)
+#define MODBUS_MAX_CLIENTS 2
+#define MODBUS_SELECT_TIMEOUT_MS 250
+#define MODBUS_SEND_POLL_MS 50
+#define MODBUS_SEND_TIMEOUT_MS 750
+#define MODBUS_CLIENT_IDLE_TIMEOUT_MS 30000
+#define MODBUS_RETRY_DELAY_MS 1000
+#define MODBUS_MIN_TEMPERATURE_TENTHS 0
+#define MODBUS_MAX_TEMPERATURE_TENTHS 1200
+#define MODBUS_TEMPERATURE_PERIOD_MS 1000
+#define MODBUS_SERVER_TASK_STACK_SIZE 5120
+#define MODBUS_TEMPERATURE_TASK_STACK_SIZE 2048
+#define MODBUS_SERVER_TASK_PRIORITY 5
+#define MODBUS_TEMPERATURE_TASK_PRIORITY 4
+
+typedef struct {
+    int socket_fd;
+    uint8_t buffer[MODBUS_MAX_ADU_SIZE];
+    size_t buffered;
+    TickType_t last_activity;
+    char peer[32];
+} modbus_client_t;
+
+static const char *TAG = "modbus_server";
+static EventGroupHandle_t network_events;
+static TaskHandle_t server_task_handle;
+static TaskHandle_t temperature_task_handle;
+static portMUX_TYPE temperature_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint16_t temperature_tenths = MODBUS_MIN_TEMPERATURE_TENTHS;
+
+static uint16_t read_u16_be(const uint8_t *data)
+{
+    return ((uint16_t)data[0] << 8) | data[1];
+}
+
+static void write_u16_be(uint8_t *data, uint16_t value)
+{
+    data[0] = (uint8_t)(value >> 8);
+    data[1] = (uint8_t)value;
+}
+
+static bool network_is_ready(void)
+{
+    return (xEventGroupGetBits(network_events) & MODBUS_NETWORK_READY_BIT) != 0;
+}
+
+static uint16_t get_temperature_tenths(void)
+{
+    portENTER_CRITICAL(&temperature_lock);
+    uint16_t value = temperature_tenths;
+    portEXIT_CRITICAL(&temperature_lock);
+    return value;
+}
+
+static void temperature_task(void *argument)
+{
+    (void)argument;
+    TickType_t last_wake = xTaskGetTickCount();
+
+    while (true) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(MODBUS_TEMPERATURE_PERIOD_MS));
+
+        portENTER_CRITICAL(&temperature_lock);
+        temperature_tenths = temperature_tenths >= MODBUS_MAX_TEMPERATURE_TENTHS
+                                 ? MODBUS_MIN_TEMPERATURE_TENTHS
+                                 : temperature_tenths + 1;
+        portEXIT_CRITICAL(&temperature_lock);
+    }
+}
+
+static void reset_client(modbus_client_t *client)
+{
+    client->socket_fd = -1;
+    client->buffered = 0;
+    client->last_activity = 0;
+    client->peer[0] = '\0';
+}
+
+static void close_client(modbus_client_t *client)
+{
+    if (client->socket_fd >= 0) {
+        ESP_LOGI(TAG, "Client disconnected: %s", client->peer);
+        shutdown(client->socket_fd, SHUT_RDWR);
+        close(client->socket_fd);
+    }
+    reset_client(client);
+}
+
+static void close_all_clients(modbus_client_t clients[MODBUS_MAX_CLIENTS])
+{
+    for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
+        close_client(&clients[index]);
+    }
+}
+
+static bool make_nonblocking(int socket_fd)
+{
+    int flags = fcntl(socket_fd, F_GETFL, 0);
+    return flags >= 0 && fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static int create_listen_socket(void)
+{
+    int socket_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket_fd < 0) {
+        ESP_LOGE(TAG, "Could not create listen socket: errno %d", errno);
+        return -1;
+    }
+
+    int reuse_address = 1;
+    if (setsockopt(socket_fd, SOL_SOCKET, SO_REUSEADDR,
+                   &reuse_address, sizeof(reuse_address)) < 0 ||
+        !make_nonblocking(socket_fd)) {
+        ESP_LOGE(TAG, "Could not configure listen socket: errno %d", errno);
+        close(socket_fd);
+        return -1;
+    }
+
+    struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_port = htons(CONFIG_MODBUS_TCP_PORT),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
+    };
+    if (bind(socket_fd, (struct sockaddr *)&address, sizeof(address)) < 0 ||
+        listen(socket_fd, MODBUS_MAX_CLIENTS) < 0) {
+        ESP_LOGE(TAG, "Could not listen on Modbus TCP port %d: errno %d",
+                 CONFIG_MODBUS_TCP_PORT, errno);
+        close(socket_fd);
+        return -1;
+    }
+
+    ESP_LOGI(TAG, "Listening on Modbus TCP port %d", CONFIG_MODBUS_TCP_PORT);
+    return socket_fd;
+}
+
+static bool send_frame(modbus_client_t *client, const uint8_t *frame, size_t length)
+{
+    size_t sent_total = 0;
+    TickType_t started = xTaskGetTickCount();
+
+    while (sent_total < length && network_is_ready()) {
+        int sent = send(client->socket_fd, frame + sent_total,
+                        length - sent_total, 0);
+        if (sent > 0) {
+            sent_total += (size_t)sent;
+            continue;
+        }
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+            ESP_LOGW(TAG, "Response send failed to %s: errno %d", client->peer, errno);
+            return false;
+        }
+
+        if (xTaskGetTickCount() - started >= pdMS_TO_TICKS(MODBUS_SEND_TIMEOUT_MS)) {
+            ESP_LOGW(TAG, "Response send timed out to %s", client->peer);
+            return false;
+        }
+
+        fd_set write_fds;
+        FD_ZERO(&write_fds);
+        FD_SET(client->socket_fd, &write_fds);
+        struct timeval timeout = {
+            .tv_sec = 0,
+            .tv_usec = MODBUS_SEND_POLL_MS * 1000,
+        };
+        int selected = select(client->socket_fd + 1, NULL, &write_fds, NULL, &timeout);
+        if (selected < 0 && errno != EINTR) {
+            ESP_LOGW(TAG, "Response send select failed to %s: errno %d",
+                     client->peer, errno);
+            return false;
+        }
+    }
+
+    return sent_total == length;
+}
+
+static bool send_exception(modbus_client_t *client, uint16_t transaction_id,
+                           uint8_t unit_id, uint8_t function, uint8_t exception_code)
+{
+    uint8_t response[9];
+    write_u16_be(&response[0], transaction_id);
+    write_u16_be(&response[2], 0);
+    write_u16_be(&response[4], 3);
+    response[6] = unit_id;
+    response[7] = function | 0x80;
+    response[8] = exception_code;
+
+    ESP_LOGW(TAG, "Exception response: peer=%s transaction=%u function=0x%02x code=0x%02x",
+             client->peer, transaction_id, function, exception_code);
+    return send_frame(client, response, sizeof(response));
+}
+
+static bool process_request(modbus_client_t *client, const uint8_t *frame, size_t frame_size)
+{
+    uint16_t transaction_id = read_u16_be(&frame[0]);
+    uint16_t protocol_id = read_u16_be(&frame[2]);
+    uint16_t length = read_u16_be(&frame[4]);
+    uint8_t unit_id = frame[6];
+    const uint8_t *pdu = &frame[7];
+    size_t pdu_length = length - 1;
+
+    if (protocol_id != 0) {
+        ESP_LOGW(TAG, "Closing %s for protocol id %u", client->peer, protocol_id);
+        return false;
+    }
+
+    if (unit_id != CONFIG_MODBUS_UNIT_ID) {
+        ESP_LOGW(TAG, "Ignoring transaction %u from %s for unit %u",
+                 transaction_id, client->peer, unit_id);
+        return true;
+    }
+
+    uint8_t function = pdu[0];
+    if (function != MODBUS_READ_INPUT_REGISTERS) {
+        return send_exception(client, transaction_id, unit_id, function,
+                              MODBUS_EXCEPTION_ILLEGAL_FUNCTION);
+    }
+
+    if (pdu_length != 5 || frame_size != 12) {
+        return send_exception(client, transaction_id, unit_id, function,
+                              MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
+    }
+
+    uint16_t register_address = read_u16_be(&pdu[1]);
+    uint16_t quantity = read_u16_be(&pdu[3]);
+    if (quantity == 0 || quantity > 125) {
+        return send_exception(client, transaction_id, unit_id, function,
+                              MODBUS_EXCEPTION_ILLEGAL_DATA_VALUE);
+    }
+    if (register_address != CONFIG_MODBUS_INPUT_REGISTER_ADDRESS || quantity != 1) {
+        return send_exception(client, transaction_id, unit_id, function,
+                              MODBUS_EXCEPTION_ILLEGAL_DATA_ADDRESS);
+    }
+
+    uint16_t value = get_temperature_tenths();
+    uint8_t response[11];
+    write_u16_be(&response[0], transaction_id);
+    write_u16_be(&response[2], 0);
+    write_u16_be(&response[4], 5);
+    response[6] = unit_id;
+    response[7] = MODBUS_READ_INPUT_REGISTERS;
+    response[8] = 2;
+    write_u16_be(&response[9], value);
+
+    if (!send_frame(client, response, sizeof(response))) {
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Read served: peer=%s transaction=%u temperature=%u.%u C",
+             client->peer, transaction_id, value / 10, value % 10);
+    return true;
+}
+
+static bool receive_client_data(modbus_client_t *client)
+{
+    if (client->buffered >= sizeof(client->buffer)) {
+        ESP_LOGW(TAG, "Closing %s after receive buffer overflow", client->peer);
+        return false;
+    }
+
+    int received = recv(client->socket_fd, client->buffer + client->buffered,
+                        sizeof(client->buffer) - client->buffered, 0);
+    if (received == 0) {
+        return false;
+    }
+    if (received < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            return true;
+        }
+        ESP_LOGW(TAG, "Receive failed from %s: errno %d", client->peer, errno);
+        return false;
+    }
+
+    client->buffered += (size_t)received;
+    client->last_activity = xTaskGetTickCount();
+
+    while (client->buffered >= 7) {
+        uint16_t length = read_u16_be(&client->buffer[4]);
+        if (length < 2 || length > MODBUS_MAX_PDU_SIZE + 1) {
+            ESP_LOGW(TAG, "Closing %s for invalid MBAP length %u", client->peer, length);
+            return false;
+        }
+
+        size_t frame_size = 6 + length;
+        if (client->buffered < frame_size) {
+            break;
+        }
+        if (!process_request(client, client->buffer, frame_size)) {
+            return false;
+        }
+
+        client->buffered -= frame_size;
+        if (client->buffered > 0) {
+            memmove(client->buffer, client->buffer + frame_size, client->buffered);
+        }
+    }
+
+    return true;
+}
+
+static void accept_clients(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLIENTS])
+{
+    while (true) {
+        struct sockaddr_in address;
+        socklen_t address_length = sizeof(address);
+        int client_socket = accept(listen_socket, (struct sockaddr *)&address, &address_length);
+        if (client_socket < 0) {
+            if (errno != EAGAIN && errno != EWOULDBLOCK) {
+                ESP_LOGW(TAG, "Accept failed: errno %d", errno);
+            }
+            return;
+        }
+
+        modbus_client_t *slot = NULL;
+        for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
+            if (clients[index].socket_fd < 0) {
+                slot = &clients[index];
+                break;
+            }
+        }
+
+        if (slot == NULL || !make_nonblocking(client_socket)) {
+            ESP_LOGW(TAG, "Rejecting Modbus client: no slot or socket setup failed");
+            close(client_socket);
+            continue;
+        }
+
+        reset_client(slot);
+        slot->socket_fd = client_socket;
+        slot->last_activity = xTaskGetTickCount();
+        char ip_address[INET_ADDRSTRLEN];
+        inet_ntoa_r(address.sin_addr, ip_address, sizeof(ip_address));
+        snprintf(slot->peer, sizeof(slot->peer), "%s:%u",
+                 ip_address, (unsigned int)ntohs(address.sin_port));
+        ESP_LOGI(TAG, "Client connected: %s", slot->peer);
+    }
+}
+
+static void run_server(int listen_socket, modbus_client_t clients[MODBUS_MAX_CLIENTS])
+{
+    while (network_is_ready()) {
+        if (ulTaskNotifyTake(pdTRUE, 0) > 0) {
+            return;
+        }
+
+        fd_set read_fds;
+        FD_ZERO(&read_fds);
+        FD_SET(listen_socket, &read_fds);
+        int max_socket = listen_socket;
+
+        for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
+            if (clients[index].socket_fd >= 0) {
+                FD_SET(clients[index].socket_fd, &read_fds);
+                if (clients[index].socket_fd > max_socket) {
+                    max_socket = clients[index].socket_fd;
+                }
+            }
+        }
+
+        struct timeval timeout = {
+            .tv_sec = 0,
+            .tv_usec = MODBUS_SELECT_TIMEOUT_MS * 1000,
+        };
+        int selected = select(max_socket + 1, &read_fds, NULL, NULL, &timeout);
+        if (selected < 0 && errno != EINTR) {
+            ESP_LOGW(TAG, "Server select failed: errno %d", errno);
+            return;
+        }
+
+        if (selected > 0 && FD_ISSET(listen_socket, &read_fds)) {
+            accept_clients(listen_socket, clients);
+        }
+
+        for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
+            modbus_client_t *client = &clients[index];
+            if (client->socket_fd < 0) {
+                continue;
+            }
+
+            if (selected > 0 && FD_ISSET(client->socket_fd, &read_fds) &&
+                !receive_client_data(client)) {
+                close_client(client);
+                continue;
+            }
+
+            if (xTaskGetTickCount() - client->last_activity >=
+                pdMS_TO_TICKS(MODBUS_CLIENT_IDLE_TIMEOUT_MS)) {
+                ESP_LOGW(TAG, "Closing idle client: %s", client->peer);
+                close_client(client);
+            }
+        }
+    }
+}
+
+static void server_task(void *argument)
+{
+    (void)argument;
+    modbus_client_t clients[MODBUS_MAX_CLIENTS];
+    for (size_t index = 0; index < MODBUS_MAX_CLIENTS; index++) {
+        reset_client(&clients[index]);
+    }
+
+    while (true) {
+        xEventGroupWaitBits(network_events, MODBUS_NETWORK_READY_BIT,
+                            pdFALSE, pdTRUE, portMAX_DELAY);
+        ulTaskNotifyTake(pdTRUE, 0);
+
+        int listen_socket = create_listen_socket();
+        if (listen_socket < 0) {
+            vTaskDelay(pdMS_TO_TICKS(MODBUS_RETRY_DELAY_MS));
+            continue;
+        }
+
+        run_server(listen_socket, clients);
+        close_all_clients(clients);
+        close(listen_socket);
+        ESP_LOGI(TAG, "Listener stopped for network transition");
+    }
+}
+
+esp_err_t modbus_server_start(void)
+{
+    if (network_events != NULL) {
+        return ESP_OK;
+    }
+
+    network_events = xEventGroupCreate();
+    if (network_events == NULL) {
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (xTaskCreate(temperature_task, "modbus_temperature",
+                    MODBUS_TEMPERATURE_TASK_STACK_SIZE, NULL,
+                    MODBUS_TEMPERATURE_TASK_PRIORITY,
+                    &temperature_task_handle) != pdPASS) {
+        vEventGroupDelete(network_events);
+        network_events = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    if (xTaskCreate(server_task, "modbus_server", MODBUS_SERVER_TASK_STACK_SIZE,
+                    NULL, MODBUS_SERVER_TASK_PRIORITY,
+                    &server_task_handle) != pdPASS) {
+        vTaskDelete(temperature_task_handle);
+        temperature_task_handle = NULL;
+        vEventGroupDelete(network_events);
+        network_events = NULL;
+        return ESP_ERR_NO_MEM;
+    }
+
+    ESP_LOGI(TAG, "Configured port %d, unit %d, input register %u",
+             CONFIG_MODBUS_TCP_PORT, CONFIG_MODBUS_UNIT_ID,
+             (unsigned int)CONFIG_MODBUS_INPUT_REGISTER_ADDRESS);
+    return ESP_OK;
+}
+
+void modbus_server_set_network_ready(bool ready)
+{
+    if (network_events == NULL) {
+        return;
+    }
+
+    if (ready) {
+        xEventGroupSetBits(network_events, MODBUS_NETWORK_READY_BIT);
+    } else {
+        xEventGroupClearBits(network_events, MODBUS_NETWORK_READY_BIT);
+    }
+
+    if (server_task_handle != NULL) {
+        xTaskNotifyGive(server_task_handle);
+    }
+}

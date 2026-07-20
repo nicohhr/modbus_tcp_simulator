@@ -22,7 +22,7 @@
 #include "esp_mac.h"
 #include "esp_event.h"
 #include "esp_netif.h"
-#include "modbus_client.h"
+#include "modbus_server.h"
 #include "ota_server.h"
 
 // Wired ethernet controller chip GPIO
@@ -159,12 +159,12 @@ void eth_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_i
 
         case ETHERNET_EVENT_DISCONNECTED:
             ESP_LOGI(ETH_TAG, "ethernet disconnected");
-            modbus_client_set_network_ready(false);
+            modbus_server_set_network_ready(false);
             break;
 
         case ETHERNET_EVENT_STOP:
             ESP_LOGI(ETH_TAG, "ethernet stopped");
-            modbus_client_set_network_ready(false);
+            modbus_server_set_network_ready(false);
             break;
     }
 }
@@ -178,7 +178,7 @@ void dhcp_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_
     ESP_LOGI(ETH_TAG, "Gateway: " IPSTR, IP2STR(&casted_event_data->ip_info.gw));
     ESP_LOGI(ETH_TAG, "Netmask: " IPSTR, IP2STR(&casted_event_data->ip_info.netmask));
 
-    modbus_client_set_network_ready(true);
+    modbus_server_set_network_ready(true);
 
     esp_err_t err = ota_server_start();
     if (err != ESP_OK) {
@@ -189,7 +189,7 @@ void dhcp_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_
 void lost_ip_event_handler(void *handler_arg, esp_event_base_t base, int32_t event_id, void *event_data)
 {
     ESP_LOGI(ETH_TAG, "DHCP address lost");
-    modbus_client_set_network_ready(false);
+    modbus_server_set_network_ready(false);
 }
 
 static esp_err_t create_eth_netif(esp_eth_handle_t out_handle){
@@ -249,7 +249,7 @@ void app_main(void)
     ESP_ERROR_CHECK(init_nvs());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    ESP_ERROR_CHECK(modbus_client_start());
+    ESP_ERROR_CHECK(modbus_server_start());
     ESP_ERROR_CHECK(w5500_driver_init(&eth_handle));
     ESP_ERROR_CHECK(create_eth_netif(eth_handle));
     // Registering event handlers
