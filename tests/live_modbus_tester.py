@@ -428,6 +428,43 @@ class LiveBoardTests(unittest.TestCase):
                 self.assertAlmostEqual(second[2], held, places=3)
                 self.assertEqual(len(first[0]), config["modbus"]["register_count"])
 
+    def test_04_sinusoidal_full_cycle(self):
+        """Verify minimum, midpoint maximum, and return over one timed cycle."""
+
+        config = copy.deepcopy(self.original_config)
+        config["modbus"]["port"] = self.test_port
+        config["modbus"]["register_count"] = 1
+        config["measurement"].update({"minimum": 0, "maximum": 100})
+        config["measurement"]["encoding"].update(
+            {
+                "type": "uint16",
+                "scale": 1,
+                "offset": 0,
+                "byte_order": "big",
+                "word_order": "high_first",
+            }
+        )
+        config["generator"].update(
+            {"mode": "sinusoidal", "step": 1, "period_ms": 2000}
+        )
+        api("/api/v1/config", "PUT", config)
+        # Sample immediately: waiting for the listener would consume a material
+        # fraction of this deliberately short cycle and obscure its start phase.
+        start = api("/api/v1/value")["value"]
+        time.sleep(0.9)
+        peak = api("/api/v1/value")["value"]
+        time.sleep(1.0)
+        returned = api("/api/v1/value")["value"]
+        self.assertLessEqual(start, 10)
+        self.assertGreaterEqual(peak, 90)
+        self.assertLessEqual(returned, 10)
+        wait_for_listener(self.test_port)
+
+        status, response, _raw = json_http(
+            "/api/v1/value", "PUT", {"value": 50}
+        )
+        assert_error(self, status, response, 422)
+
     def test_05_reset_status_and_restoreable_state(self):
         """Exercise scoped resets and committed factory defaults/status."""
 

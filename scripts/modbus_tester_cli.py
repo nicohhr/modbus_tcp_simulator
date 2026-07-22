@@ -355,8 +355,10 @@ def validate_config(config: Any) -> dict[str, Any]:
                 ) from error
 
     mode = generator.get("mode")
-    if mode not in ("ramp", "constant", "manual"):
-        raise ValidationError("generator.mode must be ramp, constant, or manual")
+    if mode not in ("ramp", "constant", "manual", "sinusoidal"):
+        raise ValidationError(
+            "generator.mode must be ramp, constant, manual, or sinusoidal"
+        )
     step = _finite_number(generator.get("step"), "generator.step")
     if step <= 0 or step > maximum - minimum:
         raise ValidationError(
@@ -1325,7 +1327,9 @@ def build_parser() -> ArgumentParser:
     configure.add_argument("--offset", type=float)
     configure.add_argument("--byte-order", choices=("big", "little"))
     configure.add_argument("--word-order", choices=("high_first", "low_first"))
-    configure.add_argument("--mode", choices=("ramp", "constant", "manual"))
+    configure.add_argument(
+        "--mode", choices=("ramp", "constant", "manual", "sinusoidal")
+    )
     configure.add_argument("--step", type=float)
     configure.add_argument("--period-ms", type=int)
 

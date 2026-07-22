@@ -90,8 +90,9 @@ static bool network_is_ready(void)
 }
 
 /*
- * Wait for the active period and advance one ramp step. A config notification
- * interrupts the timeout so a new mode/period takes effect immediately.
+ * Wait for the active interval and advance the generator. In sinusoidal mode,
+ * period_ms is the whole cycle, so sample it at up to 100 Hz while elapsed time
+ * remains the authoritative phase. A config notification applies immediately.
  */
 static void generator_task(void *argument)
 {
@@ -99,7 +100,16 @@ static void generator_task(void *argument)
     while (true) {
         tester_config_t config;
         tester_config_get(&config, NULL);
-        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(config.period_ms)) == 0) {
+        TickType_t wait_ticks = pdMS_TO_TICKS(config.period_ms);
+        if (config.generator_mode == TESTER_GENERATOR_SINUSOIDAL) {
+            wait_ticks = pdMS_TO_TICKS(config.period_ms / 100U);
+            if (wait_ticks < 1) wait_ticks = 1;
+            TickType_t max_sample_ticks = pdMS_TO_TICKS(100U);
+            if (max_sample_ticks > 0 && wait_ticks > max_sample_ticks) {
+                wait_ticks = max_sample_ticks;
+            }
+        }
+        if (ulTaskNotifyTake(pdTRUE, wait_ticks) == 0) {
             tester_generator_advance();
         }
     }

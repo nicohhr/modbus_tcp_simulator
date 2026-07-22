@@ -428,8 +428,10 @@ static bool parse_config(const cJSON *root, tester_config_t *config,
     if (strcmp(name, "ramp") == 0) config->generator_mode = TESTER_GENERATOR_RAMP;
     else if (strcmp(name, "constant") == 0) config->generator_mode = TESTER_GENERATOR_CONSTANT;
     else if (strcmp(name, "manual") == 0) config->generator_mode = TESTER_GENERATOR_MANUAL;
+    else if (strcmp(name, "sinusoidal") == 0) config->generator_mode = TESTER_GENERATOR_SINUSOIDAL;
     else {
-        snprintf(error, error_size, "generator mode must be ramp, constant, or manual");
+        snprintf(error, error_size,
+                 "generator mode must be ramp, constant, manual, or sinusoidal");
         return false;
     }
     if (!number_field(generator, "step", &config->step, error, error_size) ||

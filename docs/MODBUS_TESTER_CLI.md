@@ -126,12 +126,15 @@ Supported engineering units are `degC`, `degF`, `percent`, `bar`, `psi`,
 of at most 31 bytes using letters, digits, spaces, `_ % . / -`; standard units
 require an empty custom label. The Modbus port may be 1..65535 except 8080,
 which is reserved for management/OTA. Unit IDs are 1..247. Generator periods
-are 100..3600000 ms.
+are 100..3600000 ms. For `ramp`, `period_ms` is the step interval; for
+`sinusoidal`, it is the complete minimum-to-minimum cycle duration.
 
 `ramp` advances by `step` and wraps to the minimum. `constant` and `manual`
-hold the current value and accept `PUT /api/v1/value`; ramp mode rejects it.
-Configuration and explicitly set/reset values are persisted in NVS. Ramp ticks
-are runtime-only and do not write flash every period.
+hold the current value and accept `PUT /api/v1/value`. `sinusoidal` starts at
+the minimum, reaches the maximum at half-period, and returns to the minimum at
+the full period; its retained `step` field is ignored. Automatic modes reject
+`PUT /api/v1/value`. Configuration and explicitly set/reset values are
+persisted in NVS. Automatic samples are runtime-only and do not write flash.
 
 ## Configuration workflows
 
@@ -158,6 +161,12 @@ python3 scripts/modbus_tester_cli.py --json configure 192.168.30.77 \
   --scale 1 --offset 0 --word-order low_first --mode manual
 python3 scripts/modbus_tester_cli.py --json set-value 192.168.30.77 12.5
 python3 scripts/modbus_tester_cli.py --json poll 192.168.30.77 --count 3
+
+# Sinusoidal RPM profile with a 20-second complete cycle
+python3 scripts/modbus_tester_cli.py --json configure 192.168.30.77 \
+  --engineering-unit custom --custom-unit-label RPM \
+  --minimum 1250 --maximum 1625 --scale 1 --step 10 \
+  --mode sinusoidal --period-ms 20000
 ```
 
 Use `--file config.json`, `--file -`, or `--config-json '{...}'` for a complete

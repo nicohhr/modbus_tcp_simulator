@@ -35,11 +35,13 @@ typedef enum {
     TESTER_WORD_ORDER_LOW_FIRST,
 } tester_word_order_t;
 
-/* Ramp advances periodically; constant/manual hold an explicit value. */
+/* Automatic modes advance periodically; constant/manual hold an explicit value. */
 typedef enum {
     TESTER_GENERATOR_RAMP = 0,
     TESTER_GENERATOR_CONSTANT,
     TESTER_GENERATOR_MANUAL,
+    /* Appended to preserve persisted numeric values of all existing modes. */
+    TESTER_GENERATOR_SINUSOIDAL,
 } tester_generator_mode_t;
 
 /* POST /reset can affect configuration, value, or both. */
@@ -93,7 +95,7 @@ double tester_value_get(void);
 /* Validate, encode-normalize, and persist an explicit held value. */
 esp_err_t tester_value_set(double value, bool require_settable_mode,
                            char *error, size_t error_size);
-/* Perform one runtime-only ramp tick; constant/manual are unchanged. */
+/* Perform one runtime-only automatic-generator tick. */
 void tester_generator_advance(void);
 /* Encode an engineering value into 2 or 4 FC04 payload bytes. */
 size_t tester_encode_value(const tester_config_t *config, double value,

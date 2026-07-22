@@ -210,20 +210,20 @@
       "required": ["mode", "step", "period_ms"],
       "properties": {
         "mode": {
-          "description": "ramp advances and wraps at the configured range; constant and manual hold the current value and permit PUT /api/v1/value.",
+          "description": "ramp advances and wraps at the configured range; sinusoidal oscillates smoothly from minimum to maximum and back; constant and manual hold the current value and permit PUT /api/v1/value.",
           "type": "string",
-          "enum": ["ramp", "constant", "manual"],
+          "enum": ["ramp", "constant", "manual", "sinusoidal"],
           "default": "ramp"
         },
         "step": {
-          "description": "Finite positive engineering-value increment used by ramp. It must be representable by the selected encoding and cannot exceed maximum - minimum.",
+          "description": "Finite positive engineering-value increment used by ramp. It is retained but ignored in sinusoidal, constant, and manual modes. It must be representable by the selected encoding and cannot exceed maximum - minimum.",
           "type": "number",
           "exclusiveMinimum": 0,
           "maximum": 3.402823466e+38,
           "default": 0.1
         },
         "period_ms": {
-          "description": "Generator update period in milliseconds. Retained in constant/manual modes for a stable complete resource.",
+          "description": "Ramp step interval, or complete minimum-to-minimum cycle duration in sinusoidal mode, in milliseconds. Retained in constant/manual modes for a stable complete resource.",
           "type": "integer",
           "minimum": 100,
           "maximum": 3600000,

@@ -119,6 +119,15 @@ class ConfigValidationTests(unittest.TestCase):
 
         self.assertEqual(cli.validate_config(default_config()), default_config())
 
+    def test_sinusoidal_mode_is_valid(self):
+        """Accept a cycle-period waveform while retaining the v1 step field."""
+
+        config = default_config()
+        config["generator"].update(
+            {"mode": "sinusoidal", "step": 0.1, "period_ms": 20000}
+        )
+        self.assertEqual(cli.validate_config(config), config)
+
     def test_rejects_invalid_types_ranges_unit_ports_and_widths(self):
         """Reject representative invalid values from every config area."""
 
